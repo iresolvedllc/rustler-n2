@@ -1,0 +1,67 @@
+name: NIF interop
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+    branches: ["*"]
+
+jobs:
+  conformance:
+    name: OTP ${{ matrix.otp }} / Elixir ${{ matrix.elixir }} / Zig ${{ matrix.zig_mode }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { otp: "29", elixir: "1.18", zig_mode: ReleaseSafe }
+          - { otp: "29", elixir: "1.18", zig_mode: Debug }
+          - { otp: "29", elixir: "1.18", zig_mode: ReleaseFast }
+          - { otp: "27", elixir: "1.18", zig_mode: ReleaseSafe }
+
+    steps:
+      - uses: actions/checkout@v6
+
+      - uses: erlef/setup-beam@v1
+        with:
+          otp-version: ${{ matrix.otp }}
+          elixir-version: ${{ matrix.elixir }}
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.1
+
+      - uses: gleam-lang/setup-gleam@v1
+        with:
+          version: 1.19.2
+
+      - uses: extractions/setup-just@v2
+
+      - name: Check generated files
+        run: just interop-check-generated
+
+      - name: Build Rust NIF
+        run: cargo build -p walking_skeleton_rust_nif
+
+      - name: Build and unit-test Zig NIF
+        working-directory: interop/native/walking_skeleton_zig
+        run: |
+          zig build -Doptimize=${{ matrix.zig_mode }}
+          zig build test -Doptimize=${{ matrix.zig_mode }}
+
+      - name: Erlang conformance
+        run: ./interop/conformance/run-erlang.sh
+
+      - name: Elixir conformance
+        run: ./interop/conformance/run-elixir.sh
+
+      - name: Gleam conformance
+        run: ./interop/conformance/run-gleam.sh
+
+      - name: Load-time manifest validation
+        run: ./interop/conformance/run-load-validation.sh
+
+      - name: Scheduler validation
+        run: ./interop/conformance/run-scheduler-validation.sh
