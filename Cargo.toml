@@ -12,6 +12,7 @@ members = [
   "rustler_tests/native/rustler_compile_tests",
   "rustler_tests/native/resource_dyncall",
   "rustler_benchmarks/native/benchmark",
+  "interop/native/walking_skeleton_rust",
 ]
 default-members = [
   "rustler",

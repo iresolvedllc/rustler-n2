@@ -1,0 +1,1088 @@
+#!/usr/bin/env escript
+%%! -noshell
+-mode(compile).
+
+%% nifgen: contract-driven wrappers and conformance tests for native NIF modules.
+%%
+%% Usage:
+%%   nifgen generate CONTRACT CASES --backend rust|zig --out DIR
+%%   nifgen check    CONTRACT CASES --backend rust|zig --out DIR
+
+main(Args) ->
+    try
+        ok = run(Args)
+    catch
+        Class:Reason:Stack ->
+            io:format(standard_error, "nifgen: ~p:~p~n~p~n", [Class, Reason, Stack]),
+            halt(1)
+    end.
+
+run([Mode, ContractPath, CasesPath | Rest]) when Mode =:= "generate"; Mode =:= "check" ->
+    Opts = parse_opts(Rest, #{}),
+    Backend = required(backend, Opts),
+    Out = required(out, Opts),
+    true = lists:member(Backend, ["rust", "zig"])
+        orelse fail("backend must be rust or zig"),
+    {ok, ContractBin} = file:read_file(ContractPath),
+    {ok, CasesBin} = file:read_file(CasesPath),
+    Contract = decode_json(ContractBin, "contract"),
+    CasesDoc = decode_json(CasesBin, "cases"),
+    Model = validate_contract(Contract),
+    Cases = validate_cases(CasesDoc, Model),
+    Files = generate_files(Model, Cases, Backend, sha256_hex(ContractBin), sha256_hex(CasesBin)),
+    case Mode of
+        "generate" -> write_files(Out, Files);
+        "check" -> check_files(Out, Files)
+    end;
+run(_) ->
+    fail("usage: nifgen generate|check CONTRACT CASES --backend rust|zig --out DIR").
+
+parse_opts([], Acc) -> Acc;
+parse_opts(["--backend", Value | Rest], Acc) -> parse_opts(Rest, Acc#{backend => Value});
+parse_opts(["--out", Value | Rest], Acc) -> parse_opts(Rest, Acc#{out => Value});
+parse_opts([Other | _], _Acc) -> fail({unknown_option, Other}).
+
+required(Key, Opts) ->
+    case maps:find(Key, Opts) of
+        {ok, Value} -> Value;
+        error -> fail({missing_option, Key})
+    end.
+
+decode_json(Bin, Label) ->
+    try json:decode(Bin) of
+        Doc -> Doc
+    catch
+        Class:Reason -> fail({invalid_json, Label, Class, Reason})
+    end.
+
+sha256_hex(Bin) ->
+    binary_to_list(binary:encode_hex(crypto:hash(sha256, Bin), lowercase)).
+
+%% ------------------------------------------------------------------
+%% Validation
+%% ------------------------------------------------------------------
+
+validate_contract(Doc) when is_map(Doc) ->
+    case maps:get(<<"schema">>, Doc, undefined) of
+        1 -> ok;
+        Other -> fail({unsupported_contract_schema, Other})
+    end,
+    Name = name(maps:get(<<"name">>, Doc, undefined), name),
+    Version = binary(maps:get(<<"version">>, Doc, undefined), version),
+    Resources = case maps:get(<<"resources">>, Doc, []) of
+        Rs when is_list(Rs) ->
+            [name(R, resource) || R <- Rs];
+        _ -> fail(resources_must_be_a_list)
+    end,
+    unique(Resources, duplicate_resource),
+    FunctionsRaw = maps:get(<<"functions">>, Doc, undefined),
+    is_list(FunctionsRaw) orelse fail(functions_must_be_a_list),
+    Functions = [validate_function(F, Resources) || F <- FunctionsRaw],
+    unique([maps:get(name, F) || F <- Functions], duplicate_function),
+    lists:member("load", [maps:get(name, F) || F <- Functions])
+        andalso fail(reserved_function_name_load),
+    lists:member("ensure_loaded", [maps:get(name, F) || F <- Functions])
+        andalso fail(reserved_function_name_ensure_loaded),
+    lists:member("load_info", [maps:get(name, F) || F <- Functions])
+        andalso fail(reserved_function_name_load_info),
+    lists:any(fun(F) -> lists:prefix("nifgen_", maps:get(name, F)) end, Functions)
+        andalso fail(reserved_function_name_prefix_nifgen),
+    seen_fn_sig(Functions),
+    ensure_no_type_name_collisions(Name, Resources, Functions),
+    #{schema => 1, name => Name, version => Version, resources => Resources, functions => Functions}.
+
+validate_function(F, Resources) when is_map(F) ->
+    Name = name(maps:get(<<"name">>, F, undefined), function),
+    ArgsRaw = maps:get(<<"args">>, F, []),
+    is_list(ArgsRaw) orelse fail({args_must_be_a_list, Name}),
+    Args = [validate_arg(A, Resources, Name) || A <- ArgsRaw],
+    unique([maps:get(name, A) || A <- Args], {duplicate_arg, Name}),
+    (length(Args) =< 255) orelse fail({too_many_args, Name}),
+    Returns = validate_type(maps:get(<<"returns">>, F, undefined), Resources, return),
+    Schedule = case maps:get(<<"schedule">>, F, <<"normal">>) of
+        <<"normal">> -> normal;
+        <<"dirty_cpu">> -> dirty_cpu;
+        <<"dirty_io">> -> dirty_io;
+        BadSchedule -> fail({invalid_schedule, Name, BadSchedule})
+    end,
+    #{name => Name, args => Args, returns => Returns, schedule => Schedule};
+validate_function(F, _) -> fail({function_must_be_an_object, F}).
+
+validate_arg(A, Resources, Fn) when is_map(A) ->
+    Name = name(maps:get(<<"name">>, A, undefined), arg),
+    Type = validate_type(maps:get(<<"type">>, A, undefined), Resources, arg),
+    case Type of
+        {resource, _} -> ok;
+        i64 -> ok;
+        binary -> ok;
+        Other -> fail({unsupported_argument_type, Fn, Name, Other})
+    end,
+    #{name => Name, type => Type};
+validate_arg(A, _, Fn) -> fail({arg_must_be_an_object, Fn, A}).
+
+validate_type(<<"i64">>, _, _) -> i64;
+validate_type(<<"binary">>, _, _) -> binary;
+validate_type(<<"unit">>, _, Kind) -> Kind =/= arg orelse fail(unit_not_valid_as_argument), unit;
+validate_type(#{<<"resource">> := R}, Resources, _Kind) ->
+    RName = name(R, resource),
+    lists:member(RName, Resources) orelse fail({unknown_resource, RName}),
+    {resource, RName};
+validate_type(#{<<"result">> := #{<<"ok">> := Ok, <<"error">> := Errors}}, Resources, Kind) when Kind =:= return ->
+    is_list(Errors) andalso Errors =/= [] orelse fail(result_errors_must_be_a_nonempty_list),
+    ErrNames = [name(E, error) || E <- Errors],
+    unique(ErrNames, duplicate_error),
+    {result, #{ok => validate_type(Ok, Resources, return), error => ErrNames}};
+validate_type(Other, _, _) -> fail({unsupported_type, Other}).
+
+name(Bin, Kind) when is_binary(Bin) ->
+    case re:run(Bin, "^[a-z][a-z0-9_]*$", [{capture, none}]) of
+        match -> check_reserved(Bin, Kind), binary_to_list(Bin);
+        nomatch -> fail({invalid_name, Kind, Bin})
+    end;
+name(Other, Kind) -> fail({invalid_name, Kind, Other}).
+
+check_reserved(Name, Kind) ->
+    Reserved = [
+        "after", "and", "andalso", "begin", "case", "catch", "cond", "end", "fun", "if",
+        "let", "not", "of", "or", "orelse", "receive", "try", "when", "xor", "do", "else",
+        "fn", "import", "pub", "type", "opaque", "use", "as", "with", "todo", "panic",
+        "assert", "def", "defmodule", "defp", "defmacro", "defstruct", "true", "false", "nil"
+    ],
+    lists:member(Name, Reserved) andalso fail({reserved_word, Kind, Name}),
+    ok.
+
+binary(Bin, _Label) when is_binary(Bin), byte_size(Bin) > 0 -> binary_to_list(Bin);
+binary(Other, Label) -> fail({invalid_binary, Label, Other}).
+
+unique(List, Error) ->
+    unique(List, Error, #{}).
+unique([], _Error, _Seen) -> ok;
+unique([H | T], Error, Seen) ->
+    case maps:is_key(H, Seen) of
+        true -> fail({Error, list_to_binary(H)});
+        false -> unique(T, Error, Seen#{H => true})
+    end.
+
+seen_fn_sig(Functions) ->
+    Sigs = [{maps:get(name, F), length(maps:get(args, F))} || F <- Functions],
+    case Sigs -- lists:usort(Sigs) of
+        [] -> ok;
+        [Dup | _] -> fail({duplicate_name_arity, Dup})
+    end.
+
+ensure_no_type_name_collisions(_ContractName, Resources, Functions) ->
+    ResourceTypes = [pascal(R) || R <- Resources],
+    unique(ResourceTypes, duplicate_resource_type_name),
+    ErrorTypes = [gleam_error_type(F) || F <- Functions, is_result(maps:get(returns, F))],
+    AllTypes = ResourceTypes ++ ErrorTypes,
+    unique(AllTypes, duplicate_gleam_type_name),
+    ok.
+
+%% ------------------------------------------------------------------
+%% Conformance cases
+%% ------------------------------------------------------------------
+
+validate_cases(Doc, Model) when is_map(Doc) ->
+    case maps:get(<<"schema">>, Doc, undefined) of
+        1 -> ok;
+        Other -> fail({unsupported_cases_schema, Other})
+    end,
+    ContractName = maps:get(name, Model),
+    case maps:get(<<"contract">>, Doc, undefined) of
+        C when is_binary(C) -> binary_to_list(C) =:= ContractName orelse fail(cases_contract_mismatch);
+        _ -> fail(cases_must_name_contract)
+    end,
+    Raw = maps:get(<<"cases">>, Doc, undefined),
+    is_list(Raw) orelse fail(cases_must_be_a_list),
+    Cases = [validate_case(C, Model) || C <- Raw],
+    unique([maps:get(id, C) || C <- Cases], duplicate_case_id),
+    Cases.
+
+validate_case(C, Model) when is_map(C) ->
+    Id = name(maps:get(<<"id">>, C, undefined), case_id),
+    Via = case maps:get(<<"via">>, C, <<"wrapper">>) of
+        <<"wrapper">> -> wrapper;
+        <<"raw">> -> raw;
+        BadVia -> fail({invalid_via, Id, BadVia})
+    end,
+    Kind = case maps:get(<<"kind">>, C, <<"call">>) of
+        <<"call">> -> call;
+        <<"script">> -> script;
+        BadKind -> fail({invalid_case_kind, Id, BadKind})
+    end,
+    case Kind of
+        call -> validate_call_case(Id, Via, C, Model);
+        script -> validate_script_case(Id, Via, C, Model)
+    end;
+validate_case(C, _) -> fail({case_must_be_an_object, C}).
+
+validate_call_case(Id, Via, C, Model) ->
+    Fn = find_function(maps:get(<<"function">>, C, undefined), Model, Id),
+    Args = arg_values(maps:get(<<"args">>, C, undefined), length(maps:get(args, Fn)), Id),
+    check_args(Args, Fn, Via, Id),
+    Expect = validate_expect(maps:get(<<"expect">>, C, undefined), Fn, Id),
+    #{id => Id, kind => call, via => Via, function => maps:get(name, Fn), args => Args, expect => Expect}.
+
+validate_script_case(Id, Via, C, Model) ->
+    StepsRaw = maps:get(<<"steps">>, C, undefined),
+    is_list(StepsRaw) andalso StepsRaw =/= [] orelse fail({script_needs_steps, Id}),
+    {Steps, _} = lists:mapfoldl(fun(S, Vars) -> validate_step(S, Vars, Model, Id, Via) end, #{}, StepsRaw),
+    #{id => Id, kind => script, via => Via, steps => Steps}.
+
+validate_step(S, Vars, Model, Id, CaseVia) when is_map(S) ->
+    Fn = find_function(maps:get(<<"function">>, S, undefined), Model, Id),
+    Args = arg_values(maps:get(<<"args">>, S, undefined), length(maps:get(args, Fn)), Id),
+    check_step_args(Args, Fn, Vars, Id),
+    Capture = case maps:get(<<"capture">>, S, undefined) of
+        undefined -> undefined;
+        CapRaw ->
+            CapName = name(CapRaw, capture),
+            maps:is_key(CapName, Vars) andalso fail({duplicate_capture, Id, CapName}),
+            case maps:get(returns, Fn) of
+                {resource, _} -> {CapName, resource};
+                _ -> fail({capture_must_be_resource, Id, CapName})
+            end
+    end,
+    ExpectRaw = maps:get(<<"expect">>, S, undefined),
+    Expect = case {Capture, ExpectRaw} of
+        {undefined, undefined} -> fail({step_needs_capture_or_expect, Id});
+        {_, undefined} -> none;
+        {_, _} -> validate_expect(ExpectRaw, Fn, Id)
+    end,
+    Step = #{function => maps:get(name, Fn), args => Args, expect => Expect, capture => Capture,
+             via => CaseVia},
+    Vars1 = case Capture of
+        undefined -> Vars;
+        {CapturedName, _} -> Vars#{CapturedName => resource}
+    end,
+    {Step, Vars1};
+validate_step(S, _, _, Id, _) -> fail({step_must_be_an_object, Id, S}).
+
+find_function(RawName, Model, Id) when is_binary(RawName) ->
+    case [F || F <- maps:get(functions, Model), maps:get(name, F) =:= binary_to_list(RawName)] of
+        [Fn] -> Fn;
+        [] -> fail({unknown_function, Id, RawName})
+    end;
+find_function(_, _, Id) -> fail({missing_function, Id}).
+
+arg_values(Raw, Arity, Id) when is_list(Raw) ->
+    length(Raw) =:= Arity orelse fail({wrong_arity, Id, Arity, length(Raw)}),
+    [validate_value(V, Id) || V <- Raw];
+arg_values(_, _, Id) -> fail({args_must_be_a_list, Id}).
+
+validate_value(#{<<"i64">> := N}, _Id) when is_integer(N) -> #{kind => integer, value => N};
+validate_value(#{<<"integer">> := N}, _Id) when is_integer(N) -> #{kind => integer, value => N};
+validate_value(#{<<"float">> := N}, _Id) when is_number(N) -> #{kind => float, value => N};
+validate_value(#{<<"atom">> := A}, _Id) when is_binary(A) -> #{kind => atom, value => binary_to_list(A)};
+validate_value(#{<<"binary_b64">> := B64}, Id) when is_binary(B64) ->
+    try base64:decode(B64) of
+        _ -> #{kind => binary, b64 => binary_to_list(B64)}
+    catch _:_ -> fail({invalid_base64, Id})
+    end;
+validate_value(#{<<"list">> := L}, Id) when is_list(L) -> #{kind => list, value => [validate_value(V, Id) || V <- L]};
+validate_value(#{<<"var">> := V}, _Id) when is_binary(V) -> #{kind => var, value => name(V, var)};
+validate_value(V, Id) -> fail({invalid_value, Id, V}).
+
+check_args(Args, Fn, Via, Id) ->
+    lists:foreach(fun({Arg, Spec}) -> check_arg(Arg, maps:get(type, Spec), Via, Id) end,
+                  lists:zip(Args, maps:get(args, Fn))).
+
+check_step_args(Args, Fn, Vars, Id) ->
+    lists:foreach(fun({Arg, Spec}) ->
+        Type = maps:get(type, Spec),
+        case Arg of
+            #{kind := var, value := V} ->
+                case {Type, maps:find(V, Vars)} of
+                    {{resource, _}, {ok, resource}} -> ok;
+                    {{resource, _}, error} -> fail({unknown_variable, Id, V});
+                    _ -> fail({variable_not_allowed_here, Id, V})
+                end;
+            _ -> check_arg(Arg, Type, wrapper, Id)
+        end
+    end, lists:zip(Args, maps:get(args, Fn))).
+
+check_arg(#{kind := var, value := V}, {resource, _}, wrapper, Id) ->
+    fail({unexpected_variable_in_call_case, Id, V});
+check_arg(Arg, Type, wrapper, Id) ->
+    case value_matches(Arg, Type) of
+        true -> ok;
+        false -> fail({argument_does_not_match_contract, Id, Arg, Type})
+    end;
+check_arg(_Arg, _Type, raw, _Id) -> ok.
+
+value_matches(#{kind := integer, value := N}, i64) ->
+    N >= -9223372036854775808 andalso N =< 9223372036854775807;
+value_matches(#{kind := binary}, binary) -> true;
+value_matches(_, _) -> false.
+
+validate_expect(#{<<"ok">> := Value}, Fn, Id) ->
+    case maps:get(returns, Fn) of
+        {result, #{ok := Type}} ->
+            V = validate_value(Value, Id),
+            value_matches_strict(V, Type) orelse fail({expectation_does_not_match_return_type, Id, V, Type}),
+            #{kind => ok, value => V};
+        _ -> fail({ok_expectation_on_non_result, Id})
+    end;
+validate_expect(#{<<"error">> := Err}, Fn, Id) when is_binary(Err) ->
+    case maps:get(returns, Fn) of
+        {result, #{error := Errors}} ->
+            E = binary_to_list(Err),
+            lists:member(E, Errors) orelse fail({unknown_expected_error, Id, E}),
+            #{kind => error, value => E};
+        _ -> fail({error_expectation_on_non_result, Id})
+    end;
+validate_expect(#{<<"value">> := Value}, Fn, Id) ->
+    V = validate_value(Value, Id),
+    Type = maps:get(returns, Fn),
+    value_matches_strict(V, Type) orelse fail({expectation_does_not_match_return_type, Id, V, Type}),
+    #{kind => value, value => V};
+validate_expect(#{<<"raises">> := <<"badarg">>}, _Fn, _Id) -> #{kind => raises, value => badarg};
+validate_expect(Other, _, Id) -> fail({invalid_expectation, Id, Other}).
+
+value_matches_strict(#{kind := integer}, i64) -> true;
+value_matches_strict(#{kind := binary}, binary) -> true;
+value_matches_strict(#{kind := atom, value := "ok"}, unit) -> true;
+value_matches_strict(_, _) -> false.
+
+%% ------------------------------------------------------------------
+%% File generation
+%% ------------------------------------------------------------------
+
+generate_files(Model, Cases, Backend, ContractHash, CasesHash) ->
+    ContractName = maps:get(name, Model),
+    Public = ContractName ++ "_" ++ Backend,
+    Raw = Public ++ "_nif",
+    ElixirModule = pascal(Public),
+    Context = #{model => Model, cases => Cases, backend => Backend, public => Public,
+                raw => Raw, elixir_module => ElixirModule, contract_hash => ContractHash,
+                env_var => string:uppercase(Public) ++ "_PATH"},
+    RawErl = raw_erlang(Context),
+    NativeFiles = case Backend of
+        "rust" -> [
+            {filename:join(["native", "manifest.rs"]), native_manifest_rs(Context)}
+        ];
+        "zig" -> [
+            {filename:join(["native", "manifest.zig"]), native_manifest_zig(Context)},
+            {filename:join(["native", "adapter.zig"]), native_adapter_zig(Context)}
+        ]
+    end,
+    Files0 = NativeFiles ++ [
+        {filename:join(["erlang", Raw ++ ".erl"]), RawErl},
+        {filename:join(["erlang", Public ++ ".erl"]), wrapper_erlang(Context)},
+        {filename:join(["erlang_test", Public ++ "_conformance_tests.erl"]), tests_erlang(Context)},
+        {filename:join(["elixir", Public ++ ".ex"]), wrapper_elixir(Context)},
+        {filename:join(["elixir_test", Public ++ "_conformance_test.exs"]), tests_elixir(Context)},
+        {filename:join(["gleam", Public ++ ".gleam"]), wrapper_gleam(Context)},
+        {filename:join(["gleam", Public ++ "_conformance_test.gleam"]), tests_gleam(Context)},
+        {filename:join(["gleam", Raw ++ ".erl"]), RawErl}
+    ],
+    Files = [{Path, unicode:characters_to_binary(Content)} || {Path, Content} <- Files0],
+    Manifest = manifest_json(Context, ContractHash, CasesHash, [P || {P, _} <- Files]),
+    [{"manifest.json", unicode:characters_to_binary(Manifest)} | Files].
+
+manifest_json(Context, ContractHash, CasesHash, Paths) ->
+    Model = maps:get(model, Context),
+    Public = maps:get(public, Context),
+    Terms = [
+        {<<"generated_by">>, <<"nifgen">>},
+        {<<"contract_schema">>, 1},
+        {<<"abi_version">>, abi_version()},
+        {<<"contract">>, list_to_binary(maps:get(name, Model))},
+        {<<"version">>, list_to_binary(maps:get(version, Model))},
+        {<<"contract_sha256">>, list_to_binary(ContractHash)},
+        {<<"cases_sha256">>, list_to_binary(CasesHash)},
+        {<<"backend">>, list_to_binary(maps:get(backend, Context))},
+        {<<"raw_module">>, list_to_binary(maps:get(raw, Context))},
+        {<<"public">>, #{
+            <<"erlang">> => list_to_binary(Public),
+            <<"elixir">> => list_to_binary(maps:get(elixir_module, Context)),
+            <<"gleam">> => list_to_binary(Public)
+        }},
+        {<<"files">>, [list_to_binary(P) || P <- lists:sort(Paths)]}
+    ],
+    [json:encode(maps:from_list(Terms)), $\n].
+
+write_files(Out, Files) ->
+    lists:foreach(fun({Rel, Content}) ->
+        Path = filename:join(Out, Rel),
+        ok = filelib:ensure_dir(Path),
+        ok = file:write_file(Path, Content)
+    end, Files),
+    io:format("nifgen: wrote ~p generated files to ~s~n", [length(Files), Out]).
+
+check_files(Out, Files) ->
+    Expected = sets:from_list([Rel || {Rel, _} <- Files]),
+    Actual = sets:from_list(list_files(Out)),
+    Missing = lists:sort(sets:to_list(sets:subtract(Expected, Actual))),
+    Extra = lists:sort(sets:to_list(sets:subtract(Actual, Expected))),
+    Stale = lists:sort([Rel || {Rel, Content} <- Files,
+                               begin
+                                   Path = filename:join(Out, Rel),
+                                   case file:read_file(Path) of
+                                       {ok, Content} -> false;
+                                       _ -> true
+                                   end
+                               end]),
+    case {Missing, Extra, Stale} of
+        {[], [], []} ->
+            io:format("nifgen: ~s is up to date~n", [Out]);
+        _ ->
+            lists:foreach(fun(P) -> io:format(standard_error, "missing: ~s~n", [P]) end, Missing),
+            lists:foreach(fun(P) -> io:format(standard_error, "stale:   ~s~n", [P]) end, Stale),
+            lists:foreach(fun(P) -> io:format(standard_error, "extra:   ~s~n", [P]) end, Extra),
+            fail(generated_files_out_of_date)
+    end.
+
+list_files(Root) ->
+    case file:list_dir(Root) of
+        {ok, Names} -> lists:flatmap(fun(Name) ->
+            Path = filename:join(Root, Name),
+            case filelib:is_dir(Path) of
+                true -> [filename:join(Name, F) || F <- list_files(Path)];
+                false -> [Name]
+            end
+        end, Names);
+        {error, enoent} -> []
+    end.
+
+%% ------------------------------------------------------------------
+%% Naming and type rendering
+%% ------------------------------------------------------------------
+
+pascal(S) ->
+    lists:flatten([capitalize(P) || P <- string:split(S, "_", all)]).
+
+capitalize([C | Rest]) -> [string:uppercase([C]) | Rest];
+capitalize([]) -> [].
+
+erl_var(Name) -> pascal(Name).
+
+join(_Sep, []) -> "";
+join(Sep, [H | T]) -> lists:flatten([H | [[Sep, X] || X <- T]]).
+
+erl_type(i64) -> "integer()";
+erl_type(binary) -> "binary()";
+erl_type(unit) -> "ok";
+erl_type({resource, R}) -> R ++ "()";
+erl_type({result, #{ok := Ok, error := Errs}}) ->
+    "{ok, " ++ erl_type(Ok) ++ "} | {error, " ++ join(" | ", Errs) ++ "}".
+
+elixir_type(i64) -> "integer()";
+elixir_type(binary) -> "binary()";
+elixir_type(unit) -> ":ok";
+elixir_type({resource, R}) -> R ++ "()";
+elixir_type({result, #{ok := Ok, error := Errs}}) ->
+    "{:ok, " ++ elixir_type(Ok) ++ "} | {:error, " ++ join(" | ", [":" ++ E || E <- Errs]) ++ "}".
+
+gleam_type(i64) -> "Int";
+gleam_type(binary) -> "BitArray";
+gleam_type(unit) -> "Nil";
+gleam_type({resource, R}) -> pascal(R).
+
+gleam_type({result, #{ok := Ok}}, ErrorType) ->
+    "Result(" ++ gleam_type(Ok) ++ ", " ++ ErrorType ++ ")";
+gleam_type(Type, _ErrorType) ->
+    gleam_type(Type).
+
+gleam_error_type(Fn) -> pascal(maps:get(name, Fn)) ++ "Error".
+gleam_error_ctor(Fn, Err) -> pascal(maps:get(name, Fn)) ++ pascal(Err).
+
+needs_dynamic(Model) ->
+    lists:any(fun(F) ->
+        case maps:get(returns, F) of
+            {result, _} -> true;
+            {resource, _} -> true;
+            unit -> true;
+            _ -> lists:any(fun(A) -> case maps:get(type, A) of {resource, _} -> true; _ -> false end end,
+                           maps:get(args, F))
+        end
+    end, maps:get(functions, Model)).
+
+abi_version() -> 1.
+
+zig_schedule(normal) -> ".normal";
+zig_schedule(dirty_cpu) -> ".dirty_cpu";
+zig_schedule(dirty_io) -> ".dirty_io".
+
+rust_schedule(normal) -> "rustler::SchedulerFlags::Normal";
+rust_schedule(dirty_cpu) -> "rustler::SchedulerFlags::DirtyCpu";
+rust_schedule(dirty_io) -> "rustler::SchedulerFlags::DirtyIo".
+
+native_manifest_rs(Ctx) ->
+    Model = maps:get(model, Ctx),
+    [
+        "// Generated by nifgen from ", maps:get(name, Model), ". Do not edit.\n",
+        "pub const CONTRACT_SCHEMA: i64 = ", integer_to_list(maps:get(schema, Model)), ";\n",
+        "pub const ABI_VERSION: i64 = ", integer_to_list(abi_version()), ";\n",
+        "pub const CONTRACT_NAME: &str = \"", maps:get(name, Model), "\";\n",
+        "pub const CONTRACT_VERSION: &str = \"", maps:get(version, Model), "\";\n",
+        "pub const CONTRACT_SHA256: &str = \"", maps:get(contract_hash, Ctx), "\";\n",
+        "pub const BACKEND: &str = \"", maps:get(backend, Ctx), "\";\n",
+        "pub const RAW_MODULE: &str = \"", maps:get(raw, Ctx), "\";\n\n",
+        "fn string_field(info: rustler::Term, name: &str) -> Option<String> {\n",
+        "    let env = info.get_env();\n",
+        "    let key = rustler::Atom::from_str(env, name).ok()?;\n",
+        "    info.map_get(key).ok()?.decode::<String>().ok()\n",
+        "}\n\n",
+        "fn integer_field(info: rustler::Term, name: &str) -> Option<i64> {\n",
+        "    let env = info.get_env();\n",
+        "    let key = rustler::Atom::from_str(env, name).ok()?;\n",
+        "    info.map_get(key).ok()?.decode::<i64>().ok()\n",
+        "}\n\n",
+        "/// Compare a BEAM load manifest with the values compiled into this artifact.\n",
+        "pub fn matches(info: rustler::Term) -> bool {\n",
+        "    string_field(info, \"contract\").as_deref() == Some(CONTRACT_NAME)\n",
+        "        && string_field(info, \"version\").as_deref() == Some(CONTRACT_VERSION)\n",
+        "        && string_field(info, \"contract_sha256\").as_deref() == Some(CONTRACT_SHA256)\n",
+        "        && integer_field(info, \"schema\") == Some(CONTRACT_SCHEMA)\n",
+        "        && integer_field(info, \"abi\") == Some(ABI_VERSION)\n",
+        "        && string_field(info, \"backend\").as_deref() == Some(BACKEND)\n",
+        "        && string_field(info, \"raw_module\").as_deref() == Some(RAW_MODULE)\n",
+        "}\n\n",
+        rust_expected_nifs(Ctx)
+    ].
+
+rust_expected_nifs(Ctx) ->
+    Model = maps:get(model, Ctx),
+    Fns = maps:get(functions, Model),
+    [
+        "const EXPECTED_NIFS: &[(&str, rustler::codegen_runtime::c_uint, rustler::SchedulerFlags)] = &[\n",
+        [["    (\"", maps:get(name, Fn), "\", ", integer_to_list(length(maps:get(args, Fn))),
+          ", ", rust_schedule(maps:get(schedule, Fn)), "),\n"] || Fn <- Fns],
+        "];\n\n",
+        "/// Ensure compiled NIF registrations match the contract names, arities, and schedules.\n",
+        "pub fn nifs_match() -> bool {\n",
+        "    let mut matched = [false; EXPECTED_NIFS.len()];\n",
+        "    for nif in rustler::codegen_runtime::inventory::iter::<rustler::Nif> {\n",
+        "        let name = unsafe { std::ffi::CStr::from_ptr(nif.name) }.to_bytes();\n",
+        "        let mut found = None;\n",
+        "        for (index, expected) in EXPECTED_NIFS.iter().enumerate() {\n",
+        "            if !matched[index]\n",
+        "                && name == expected.0.as_bytes()\n",
+        "                && nif.arity == expected.1\n",
+        "                && nif.flags == expected.2 as rustler::codegen_runtime::c_uint\n",
+        "            {\n",
+        "                found = Some(index);\n",
+        "                break;\n",
+        "            }\n",
+        "        }\n",
+        "        match found {\n",
+        "            Some(index) => matched[index] = true,\n",
+        "            None => return false,\n",
+        "        }\n",
+        "    }\n",
+        "    matched.iter().all(|entry| *entry)\n",
+        "}\n"
+    ].
+
+native_manifest_zig(Ctx) ->
+    Model = maps:get(model, Ctx),
+    [
+        "// Generated by nifgen from ", maps:get(name, Model), ". Do not edit.\n",
+        "const zig_nif = @import(\"zig_nif\");\n\n",
+        "pub const contract_schema: i64 = ", integer_to_list(maps:get(schema, Model)), ";\n",
+        "pub const abi_version: i64 = ", integer_to_list(abi_version()), ";\n",
+        "pub const contract_name = \"", maps:get(name, Model), "\";\n",
+        "pub const contract_version = \"", maps:get(version, Model), "\";\n",
+        "pub const contract_sha256 = \"", maps:get(contract_hash, Ctx), "\";\n",
+        "pub const backend = \"", maps:get(backend, Ctx), "\";\n",
+        "pub const raw_module = \"", maps:get(raw, Ctx), "\";\n\n",
+        "/// Compare a BEAM load manifest with the values compiled into this artifact.\n",
+        "pub fn matches(env: zig_nif.Env, info: zig_nif.Term) bool {\n",
+        "    if (!zig_nif.isMap(env, info)) return false;\n",
+        "    return zig_nif.mapBinaryEquals(env, info, \"contract\", contract_name) and\n",
+        "        zig_nif.mapBinaryEquals(env, info, \"version\", contract_version) and\n",
+        "        zig_nif.mapBinaryEquals(env, info, \"contract_sha256\", contract_sha256) and\n",
+        "        zig_nif.mapIntEquals(env, info, \"schema\", contract_schema) and\n",
+        "        zig_nif.mapIntEquals(env, info, \"abi\", abi_version) and\n",
+        "        zig_nif.mapBinaryEquals(env, info, \"backend\", backend) and\n",
+        "        zig_nif.mapBinaryEquals(env, info, \"raw_module\", raw_module);\n",
+        "}\n"
+    ].
+
+native_adapter_zig(Ctx) ->
+    Model = maps:get(model, Ctx),
+    Fns = maps:get(functions, Model),
+    NifDefs = [
+        ["    zig_nif.nif(\"", maps:get(name, Fn), "\", ", integer_to_list(length(maps:get(args, Fn))),
+         ", implementation.", maps:get(name, Fn), ", ", zig_schedule(maps:get(schedule, Fn)), "),\n"]
+        || Fn <- Fns
+    ],
+    [
+        "// Generated by nifgen from ", maps:get(name, Model), ". Do not edit.\n",
+        "const std = @import(\"std\");\n",
+        "const zig_nif = @import(\"zig_nif\");\n",
+        "const manifest = @import(\"contract_manifest\");\n",
+        "const implementation = @import(\"implementation\");\n\n",
+        "fn load(env: zig_nif.Env, load_info: zig_nif.Term) zig_nif.LoadError!void {\n",
+        "    if (!manifest.matches(env, load_info)) {\n",
+        "        std.debug.print(\"nif load rejected for \" ++ manifest.raw_module ++\n",
+        "            \": contract/ABI manifest mismatch\\n\", .{});\n",
+        "        return error.ManifestMismatch;\n",
+        "    }\n",
+        "    return implementation.load(env);\n",
+        "}\n\n",
+        "const nifs = [_]zig_nif.NifDef{\n",
+        NifDefs,
+        "};\n\n",
+        "export fn nif_init() callconv(.c) *zig_nif.Entry {\n",
+        "    return zig_nif.nifInit(\"", maps:get(raw, Ctx), "\", &nifs, load);\n",
+        "}\n"
+    ].
+
+%% ------------------------------------------------------------------
+%% Erlang wrappers
+%% ------------------------------------------------------------------
+
+raw_erlang(Ctx) ->
+    Model = maps:get(model, Ctx),
+    Raw = maps:get(raw, Ctx),
+    Fns = maps:get(functions, Model),
+    Exports = ["load/1", "load/2", "load_info/0" |
+               [maps:get(name, F) ++ "/" ++ integer_to_list(length(maps:get(args, F))) || F <- Fns]],
+    Fallbacks = [raw_fallback(Fn, Raw) || Fn <- Fns],
+    [
+        "%% Generated by nifgen from ", maps:get(name, Model), ". Do not edit.\n",
+        "-module(", Raw, ").\n",
+        "-export([", join(", ", Exports), "]).\n\n",
+        "%% Load an already-built native artifact into this module.\n",
+        "%% Path has no platform suffix; erlang:load_nif/2 appends it.\n",
+        "-spec load(string()) -> ok | {error, term()}.\n",
+        "load(Path) -> load(Path, load_info()).\n\n",
+        "-spec load(string(), term()) -> ok | {error, term()}.\n",
+        "load(Path, LoadInfo) when is_list(Path) ->\n",
+        "    erlang:load_nif(Path, LoadInfo).\n\n",
+        "%% Manifest passed to the native load callback. The native module compares\n",
+        "%% every field with the values compiled into the artifact before registering\n",
+        "%% resource types.\n",
+        "-spec load_info() -> map().\n",
+        "load_info() ->\n",
+        "    #{\n",
+        "        contract => <<\"", maps:get(name, Model), "\">>,\n",
+        "        version => <<\"", maps:get(version, Model), "\">>,\n",
+        "        contract_sha256 => <<\"", maps:get(contract_hash, Ctx), "\">>,\n",
+        "        schema => ", integer_to_list(maps:get(schema, Model)), ",\n",
+        "        abi => ", integer_to_list(abi_version()), ",\n",
+        "        backend => <<\"", maps:get(backend, Ctx), "\">>,\n",
+        "        raw_module => <<\"", Raw, "\">>\n",
+        "    }.\n\n",
+        Fallbacks
+    ].
+
+raw_fallback(Fn, Raw) ->
+    Name = maps:get(name, Fn),
+    Args = [erl_var(maps:get(name, A)) || A <- maps:get(args, Fn)],
+    Pattern = case Args of
+        [] -> "";
+        _ -> join(", ", ["_" ++ A || A <- Args])
+    end,
+    [
+        Name, "(", Pattern, ") ->\n",
+        "    erlang:nif_error({nif_not_loaded, ?MODULE, ", Raw, ", ", Name, "}).\n\n"
+    ].
+
+wrapper_erlang(Ctx) ->
+    Model = maps:get(model, Ctx),
+    Public = maps:get(public, Ctx),
+    Raw = maps:get(raw, Ctx),
+    Fns = maps:get(functions, Model),
+    Exports = [maps:get(name, F) ++ "/" ++ integer_to_list(length(maps:get(args, F))) || F <- Fns],
+    Resources = maps:get(resources, Model),
+    ResourceTypes = case Resources of
+        [] -> "";
+        _ -> [
+            "-export_type([", join(", ", [R ++ "/0" || R <- Resources]), "]).\n\n",
+            [["-opaque ", R, "() :: term().\n\n"] || R <- Resources]
+        ]
+    end,
+    FnCode = [erl_wrapper_fn(Fn, Raw) || Fn <- Fns],
+    [
+        "%% Generated by nifgen from ", maps:get(name, Model), " for the ",
+        maps:get(backend, Ctx), " backend. Do not edit.\n",
+        "-module(", Public, ").\n",
+        "-export([", join(", ", Exports), "]).\n\n",
+        ResourceTypes,
+        FnCode
+    ].
+
+erl_wrapper_fn(Fn, Raw) ->
+    Name = maps:get(name, Fn),
+    Args = maps:get(args, Fn),
+    Vars = [erl_var(maps:get(name, A)) || A <- Args],
+    SpecArgs = join(", ", [[V, " :: ", erl_type(maps:get(type, A))] || {V, A} <- lists:zip(Vars, Args)]),
+    [
+        "-spec ", Name, "(", SpecArgs, ") -> ", erl_type(maps:get(returns, Fn)), ".\n",
+        Name, "(", join(", ", Vars), ") ->\n",
+        "    ", Raw, ":", Name, "(", join(", ", Vars), ").\n\n"
+    ].
+
+%% ------------------------------------------------------------------
+%% Elixir wrappers
+%% ------------------------------------------------------------------
+
+wrapper_elixir(Ctx) ->
+    Model = maps:get(model, Ctx),
+    Module = maps:get(elixir_module, Ctx),
+    Raw = maps:get(raw, Ctx),
+    Resources = maps:get(resources, Model),
+    ResourcesCode = [["  @type ", R, " :: term()\n"] || R <- Resources],
+    FnsCode = [elixir_wrapper_fn(Fn, Raw) || Fn <- maps:get(functions, Model)],
+    [
+        "# Generated by nifgen from ", maps:get(name, Model), " for the ",
+        maps:get(backend, Ctx), " backend. Do not edit.\n",
+        "defmodule ", Module, " do\n",
+        "  @moduledoc false\n\n",
+        case ResourcesCode of [] -> ""; _ -> [ResourcesCode, "\n"] end,
+        FnsCode,
+        "end\n"
+    ].
+
+elixir_wrapper_fn(Fn, Raw) ->
+    Name = maps:get(name, Fn),
+    Args = maps:get(args, Fn),
+    ArgNames = [maps:get(name, A) || A <- Args],
+    SpecArgs = join(", ", [[N, " :: ", elixir_type(maps:get(type, A))] || {N, A} <- lists:zip(ArgNames, Args)]),
+    [
+        "  @spec ", Name, "(", SpecArgs, ") :: ", elixir_type(maps:get(returns, Fn)), "\n",
+        "  def ", Name, "(", join(", ", ArgNames), "), do: :", Raw, ".", Name,
+        "(", join(", ", ArgNames), ")\n\n"
+    ].
+
+%% ------------------------------------------------------------------
+%% Gleam wrappers
+%% ------------------------------------------------------------------
+
+wrapper_gleam(Ctx) ->
+    Model = maps:get(model, Ctx),
+    Raw = maps:get(raw, Ctx),
+    EnvVar = maps:get(env_var, Ctx),
+    Fns = maps:get(functions, Model),
+    Resources = maps:get(resources, Model),
+    Imports = case needs_dynamic(Model) of
+        true -> "import gleam/dynamic.{type Dynamic}\nimport nif_interop\n\n";
+        false -> "import nif_interop\n\n"
+    end,
+    ResourceDefs = [[
+        "/// Opaque handle owned by the native module. It can only be passed back to that module.\n",
+        "pub opaque type ", pascal(R), " {\n",
+        "  ", pascal(R), "(value: Dynamic)\n",
+        "}\n\n",
+        "fn unwrap_", R, "(value: ", pascal(R), ") -> Dynamic {\n",
+        "  let ", pascal(R), "(inner) = value\n",
+        "  inner\n",
+        "}\n\n"
+    ] || R <- Resources],
+    ErrorDefs = [gleam_error_def(Fn) || Fn <- Fns, is_result(maps:get(returns, Fn))],
+    FnDefs = [gleam_wrapper_fn(Fn, Raw) || Fn <- Fns],
+    [
+        "// Generated by nifgen from ", maps:get(name, Model), " for the ",
+        maps:get(backend, Ctx), " backend. Do not edit.\n\n",
+        Imports,
+        "/// Loads this wrapper's native artifact from the path named by ", EnvVar,
+        ".\n/// Calling it again after a successful load is harmless.\n",
+        "pub fn ensure_loaded() -> Nil {\n",
+        "  nif_interop.ensure_nif_loaded(\"", Raw, "\", \"", EnvVar, "\")\n",
+        "}\n\n",
+        ResourceDefs,
+        ErrorDefs,
+        FnDefs
+    ].
+
+is_result({result, _}) -> true;
+is_result(_) -> false.
+
+gleam_error_def(Fn) ->
+    Errors = maps:get(error, element(2, maps:get(returns, Fn))),
+    [
+        "pub type ", gleam_error_type(Fn), " {\n",
+        [["  ", gleam_error_ctor(Fn, E), "\n"] || E <- Errors],
+        "}\n\n"
+    ].
+
+gleam_wrapper_fn(Fn, Raw) ->
+    Name = maps:get(name, Fn),
+    Args = maps:get(args, Fn),
+    Return = maps:get(returns, Fn),
+    ErrorType = case Return of {result, _} -> gleam_error_type(Fn); _ -> "" end,
+    RawParams = [[maps:get(name, A), ": ", gleam_raw_param(A)] || A <- Args],
+    RawSig = [
+        "@external(erlang, \"", Raw, "\", \"", Name, "\")\n",
+        "fn raw_", Name, "(", join(", ", RawParams), ") -> ", gleam_raw_return(Return), "\n\n"
+    ],
+    ArgsExpr = [gleam_arg_expr(A) || A <- Args],
+    Body = case Return of
+        {result, #{ok := OkType, error := Errors}} ->
+            [
+                "pub fn ", Name, "(", gleam_params(Args), ") -> ", gleam_type(Return, ErrorType), " {\n",
+                "  let raw = raw_", Name, "(", join(", ", ArgsExpr), ")\n",
+                "  case nif_interop.is_ok(raw) {\n",
+                "    True -> Ok(", gleam_ok_expr(OkType, "raw"), ")\n",
+                "    False ->\n",
+                "      case nif_interop.error_name(raw) {\n",
+                [["        \"", E, "\" -> Error(", gleam_error_ctor(Fn, E), ")\n"] || E <- Errors],
+                "        _ -> panic as \"native contract violation: ", Name, " returned an unknown error\"\n",
+                "      }\n",
+                "  }\n",
+                "}\n\n"
+            ];
+        {resource, R} ->
+            [
+                "pub fn ", Name, "(", gleam_params(Args), ") -> ", pascal(R), " {\n",
+                "  ", pascal(R), "(raw_", Name, "(", join(", ", ArgsExpr), "))\n",
+                "}\n\n"
+            ];
+        unit ->
+            [
+                "pub fn ", Name, "(", gleam_params(Args), ") -> Nil {\n",
+                "  nif_interop.expect_ok_unit(raw_", Name, "(", join(", ", ArgsExpr), "))\n",
+                "}\n\n"
+            ];
+        _ ->
+            [
+                "pub fn ", Name, "(", gleam_params(Args), ") -> ", gleam_type(Return, ErrorType), " {\n",
+                "  raw_", Name, "(", join(", ", ArgsExpr), ")\n",
+                "}\n\n"
+            ]
+    end,
+    [RawSig, Body].
+
+gleam_raw_param(Arg) ->
+    case maps:get(type, Arg) of
+        {resource, _} -> "Dynamic";
+        Type -> gleam_type(Type, "")
+    end.
+
+gleam_raw_return({result, _}) -> "Dynamic";
+gleam_raw_return({resource, _}) -> "Dynamic";
+gleam_raw_return(unit) -> "Dynamic";
+gleam_raw_return(Type) -> gleam_type(Type, "").
+
+gleam_params(Args) ->
+    join(", ", [[maps:get(name, A), ": ", gleam_param_type(maps:get(type, A))] || A <- Args]).
+
+gleam_param_type(Type) -> case Type of {resource, R} -> pascal(R); _ -> gleam_type(Type, "") end.
+
+gleam_arg_expr(Arg) ->
+    Name = maps:get(name, Arg),
+    case maps:get(type, Arg) of
+        {resource, R} -> "unwrap_" ++ R ++ "(" ++ Name ++ ")";
+        _ -> Name
+    end.
+
+gleam_ok_expr(unit, RawExpr) -> "nif_interop.expect_ok_unit(" ++ RawExpr ++ ")";
+gleam_ok_expr({resource, R}, RawExpr) -> pascal(R) ++ "(nif_interop.ok_resource(" ++ RawExpr ++ "))";
+gleam_ok_expr(i64, RawExpr) -> "nif_interop.ok_int(" ++ RawExpr ++ ")";
+gleam_ok_expr(binary, RawExpr) -> "nif_interop.ok_binary(" ++ RawExpr ++ ")";
+gleam_ok_expr(Type, RawExpr) -> fail({unsupported_gleam_ok_type, Type, RawExpr}).
+
+%% ------------------------------------------------------------------
+%% Generated tests
+%% ------------------------------------------------------------------
+
+tests_erlang(Ctx) ->
+    Model = maps:get(model, Ctx),
+    Public = maps:get(public, Ctx),
+    Raw = maps:get(raw, Ctx),
+    Module = Public ++ "_conformance_tests",
+    Cases = maps:get(cases, Ctx),
+    FnCode = [erl_test_case(C, Public, Raw) || C <- Cases],
+    [
+        "%% Generated by nifgen from ", maps:get(name, Model), " cases. Do not edit.\n",
+        "-module(", Module, ").\n",
+        "-include_lib(\"eunit/include/eunit.hrl\").\n\n",
+        FnCode
+    ].
+
+erl_test_case(#{kind := call, id := Id, via := Via, function := Fn, args := Args, expect := Expect}, Public, Raw) ->
+    Mod = case Via of raw -> Raw; wrapper -> Public end,
+    Call = [Mod, ":", Fn, "(", join(", ", [erl_value(A) || A <- Args]), ")"],
+    [
+        atom(Id), "_test() ->\n",
+        "    ", erl_expect(Expect, Call), ".\n\n"
+    ];
+erl_test_case(#{kind := script, id := Id, steps := Steps}, Public, Raw) ->
+    {Lines, _} = lists:mapfoldl(fun(S, N) ->
+        {Line, Next} = erl_script_step(S, N, Public, Raw),
+        {Line, Next}
+    end, 1, Steps),
+    [
+        atom(Id), "_test() ->\n",
+        Lines,
+        "    ok.\n\n"
+    ].
+
+erl_script_step(Step, N, Public, Raw) ->
+    Via = maps:get(via, Step),
+    Mod = case Via of raw -> Raw; wrapper -> Public end,
+    Call = [Mod, ":", maps:get(function, Step), "(", join(", ", [erl_script_value(A) || A <- maps:get(args, Step)]), ")"],
+    Line = case {maps:get(capture, Step), maps:get(expect, Step)} of
+        {{Cap, resource}, none} -> ["    ", erl_var(Cap), " = ", Call, ",\n"];
+        {undefined, Expect} -> ["    ", erl_expect(Expect, Call), ",\n"]
+    end,
+    {Line, N + 1}.
+
+erl_expect(#{kind := ok, value := V}, Call) ->
+    ["?assertEqual({ok, ", erl_value(V), "}, ", Call, ")"];
+erl_expect(#{kind := error, value := E}, Call) ->
+    ["?assertEqual({error, ", atom(E), "}, ", Call, ")"];
+erl_expect(#{kind := value, value := V}, Call) ->
+    ["?assertEqual(", erl_value(V), ", ", Call, ")"];
+erl_expect(#{kind := raises, value := badarg}, Call) ->
+    ["?assertError(badarg, ", Call, ")"].
+
+erl_value(#{kind := integer, value := N}) -> integer_to_list(N);
+erl_value(#{kind := float, value := N}) -> float_to_list(N, [{decimals, 2}]);
+erl_value(#{kind := atom, value := A}) -> atom(A);
+erl_value(#{kind := binary, b64 := B64}) -> ["base64:decode(<<\"", B64, "\">>)"];
+erl_value(#{kind := list, value := Vs}) -> ["[", join(", ", [erl_value(V) || V <- Vs]), "]"];
+erl_value(#{kind := var, value := V}) -> erl_var(V).
+
+erl_script_value(#{kind := var, value := V}) -> erl_var(V);
+erl_script_value(V) -> erl_value(V).
+
+tests_elixir(Ctx) ->
+    Model = maps:get(model, Ctx),
+    Public = maps:get(public, Ctx),
+    Raw = maps:get(raw, Ctx),
+    Module = maps:get(elixir_module, Ctx) ++ "ConformanceTest",
+    Cases = maps:get(cases, Ctx),
+    FnCode = [elixir_test_case(C, Public, Raw) || C <- Cases],
+    [
+        "# Generated by nifgen from ", maps:get(name, Model), " cases. Do not edit.\n",
+        "defmodule ", Module, " do\n",
+        "  use ExUnit.Case, async: true\n\n",
+        "  alias ", maps:get(elixir_module, Ctx), ", as: Nif\n\n",
+        FnCode,
+        "end\n"
+    ].
+
+elixir_test_case(#{kind := call, id := Id, via := Via, function := Fn, args := Args, expect := Expect}, _Public, Raw) ->
+    Target = case Via of raw -> [":", Raw]; wrapper -> ["Nif"] end,
+    Call = [Target, ".", Fn, "(", join(", ", [elixir_value(A) || A <- Args]), ")"],
+    [
+        "  test \"", Id, "\" do\n",
+        "    ", elixir_expect(Expect, Call), "\n",
+        "  end\n\n"
+    ];
+elixir_test_case(#{kind := script, id := Id, steps := Steps}, _Public, _Raw) ->
+    Lines = [elixir_script_step(S) || S <- Steps],
+    [
+        "  test \"", Id, "\" do\n",
+        Lines,
+        "    :ok\n",
+        "  end\n\n"
+    ].
+
+elixir_script_step(Step) ->
+    Call = ["Nif.", maps:get(function, Step), "(", join(", ", [elixir_script_value(A) || A <- maps:get(args, Step)]), ")"],
+    case {maps:get(capture, Step), maps:get(expect, Step)} of
+        {{Cap, resource}, none} -> ["    ", Cap, " = ", Call, "\n"];
+        {undefined, Expect} -> ["    ", elixir_expect(Expect, Call), "\n"]
+    end.
+
+elixir_expect(#{kind := ok, value := V}, Call) ->
+    ["assert ", Call, " == {:ok, ", elixir_value(V), "}"];
+elixir_expect(#{kind := error, value := E}, Call) ->
+    ["assert ", Call, " == {:error, :", E, "}"];
+elixir_expect(#{kind := value, value := V}, Call) ->
+    ["assert ", Call, " == ", elixir_value(V)];
+elixir_expect(#{kind := raises, value := badarg}, Call) ->
+    ["assert_raise ArgumentError, fn -> ", Call, " end"].
+
+elixir_value(#{kind := integer, value := N}) -> integer_to_list(N);
+elixir_value(#{kind := float, value := N}) -> float_to_list(N, [{decimals, 2}]);
+elixir_value(#{kind := atom, value := A}) -> [":", A];
+elixir_value(#{kind := binary, b64 := B64}) -> ["Base.decode64!(\"", B64, "\")"];
+elixir_value(#{kind := list, value := Vs}) -> ["[", join(", ", [elixir_value(V) || V <- Vs]), "]"];
+elixir_value(#{kind := var, value := V}) -> V.
+
+elixir_script_value(#{kind := var, value := V}) -> V;
+elixir_script_value(V) -> elixir_value(V).
+
+tests_gleam(Ctx) ->
+    Model = maps:get(model, Ctx),
+    Raw = maps:get(raw, Ctx),
+    Cases = maps:get(cases, Ctx),
+    RawFns = lists:usort([maps:get(function, C) || C <- Cases, maps:get(via, C) =:= raw]),
+    RawExternals = [gleam_raw_test_external(fn_by_name(Name, Model), Raw) || Name <- RawFns],
+    FnCode = [gleam_test_case(C, Model) || C <- Cases],
+    Imports = lists:usort(
+        ["import gleeunit/should", "import nif_interop"]
+        ++ ["import gleam/dynamic.{type Dynamic}" || RawFns =/= []]
+    ),
+    [
+        "// Generated by nifgen from ", maps:get(name, Model), " cases. Do not edit.\n\n",
+        [[I, "\n"] || I <- Imports],
+        "import ", maps:get(public, Ctx), " as nif\n\n",
+        RawExternals,
+        FnCode
+    ].
+
+fn_by_name(Name, Model) ->
+    hd([F || F <- maps:get(functions, Model), maps:get(name, F) =:= Name]).
+
+gleam_raw_test_external(Fn, Raw) ->
+    Name = maps:get(name, Fn),
+    Params = ["_arg" ++ integer_to_list(I) ++ ": Dynamic" || I <- lists:seq(1, length(maps:get(args, Fn)))],
+    [
+        "@external(erlang, \"", Raw, "\", \"", Name, "\")\n",
+        "fn raw_", Name, "(", join(", ", Params), ") -> Dynamic\n\n"
+    ].
+
+gleam_test_case(#{kind := call, via := raw, id := Id, function := Fn, args := Args}, _Model) ->
+    Call = ["raw_", Fn, "(", join(", ", [gleam_raw_value(A) || A <- Args]), ")"],
+    [
+        "pub fn ", Id, "_test() {\n",
+        "  nif.ensure_loaded()\n",
+        "  nif_interop.assert_badarg(fn() { ", Call, " })\n",
+        "}\n\n"
+    ];
+gleam_test_case(#{kind := call, via := wrapper, id := Id, function := Fn, args := Args, expect := Expect}, Model) ->
+    FnModel = fn_by_name(Fn, Model),
+    Call = ["nif.", Fn, "(", join(", ", [gleam_value(A) || A <- Args]), ")"],
+    [
+        "pub fn ", Id, "_test() {\n",
+        "  nif.ensure_loaded()\n",
+        "  ", Call, " |> should.equal(", gleam_expected(Expect, FnModel), ")\n",
+        "}\n\n"
+    ];
+gleam_test_case(#{kind := script, id := Id, steps := Steps}, Model) ->
+    Lines = [gleam_script_step(S, Model) || S <- Steps],
+    [
+        "pub fn ", Id, "_test() {\n",
+        "  nif.ensure_loaded()\n",
+        Lines,
+        "}\n\n"
+    ].
+
+gleam_script_step(Step, Model) ->
+    FnModel = fn_by_name(maps:get(function, Step), Model),
+    Call = ["nif.", maps:get(function, Step), "(", join(", ", [gleam_script_value(A) || A <- maps:get(args, Step)]), ")"],
+    case {maps:get(capture, Step), maps:get(expect, Step)} of
+        {{Cap, resource}, none} -> ["  let ", Cap, " = ", Call, "\n"];
+        {undefined, Expect} -> ["  ", Call, " |> should.equal(", gleam_expected(Expect, FnModel), ")\n"]
+    end.
+
+gleam_expected(#{kind := ok, value := V}, _Fn) -> ["Ok(", gleam_value(V), ")"];
+gleam_expected(#{kind := error, value := E}, Fn) -> ["Error(nif.", gleam_error_ctor(Fn, E), ")"];
+gleam_expected(#{kind := value, value := #{kind := atom, value := "ok"}}, _Fn) -> "Nil";
+gleam_expected(#{kind := value, value := V}, _Fn) -> gleam_value(V).
+
+gleam_value(#{kind := integer, value := N}) -> integer_to_list(N);
+gleam_value(#{kind := binary, b64 := B64}) -> ["nif_interop.b64(\"", B64, "\")"];
+gleam_value(#{kind := atom, value := A}) -> ["nif_interop.atom_(\"", A, "\")"];
+gleam_value(#{kind := float, value := N}) -> ["nif_interop.float_(", float_to_list(N, [{decimals, 2}]), ")"].
+
+gleam_raw_value(#{kind := integer, value := N}) -> ["nif_interop.int_(", integer_to_list(N), ")"];
+gleam_raw_value(#{kind := binary, b64 := B64}) -> ["dynamic.bit_array(nif_interop.b64(\"", B64, "\"))"];
+gleam_raw_value(#{kind := atom, value := A}) -> ["nif_interop.atom_(\"", A, "\")"];
+gleam_raw_value(#{kind := float, value := N}) -> ["nif_interop.float_(", float_to_list(N, [{decimals, 2}]), ")"];
+gleam_raw_value(#{kind := list, value := Vs}) -> ["nif_interop.list_([", join(", ", [[gleam_raw_value(V)] || V <- Vs]), "])"];
+gleam_raw_value(#{kind := var, value := V}) -> V.
+
+gleam_script_value(#{kind := var, value := V}) -> V;
+gleam_script_value(V) -> gleam_value(V).
+
+atom(S) -> lists:flatten(S).
+
+fail(Reason) -> erlang:error(Reason).

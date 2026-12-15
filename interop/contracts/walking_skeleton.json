@@ -1,0 +1,107 @@
+{
+  "schema": 1,
+  "name": "walking_skeleton",
+  "version": "0.1.0",
+  "resources": [
+    "counter"
+  ],
+  "functions": [
+    {
+      "name": "add",
+      "args": [
+        {
+          "name": "a",
+          "type": "i64"
+        },
+        {
+          "name": "b",
+          "type": "i64"
+        }
+      ],
+      "returns": {
+        "result": {
+          "ok": "i64",
+          "error": [
+            "overflow"
+          ]
+        }
+      }
+    },
+    {
+      "name": "echo_binary",
+      "args": [
+        {
+          "name": "data",
+          "type": "binary"
+        }
+      ],
+      "returns": "binary"
+    },
+    {
+      "name": "counter_new",
+      "args": [
+        {
+          "name": "initial",
+          "type": "i64"
+        }
+      ],
+      "returns": {
+        "resource": "counter"
+      }
+    },
+    {
+      "name": "counter_add",
+      "args": [
+        {
+          "name": "counter",
+          "type": {
+            "resource": "counter"
+          }
+        },
+        {
+          "name": "delta",
+          "type": "i64"
+        }
+      ],
+      "returns": {
+        "result": {
+          "ok": "i64",
+          "error": [
+            "overflow",
+            "closed"
+          ]
+        }
+      }
+    },
+    {
+      "name": "counter_close",
+      "args": [
+        {
+          "name": "counter",
+          "type": {
+            "resource": "counter"
+          }
+        }
+      ],
+      "returns": "unit"
+    },
+    {
+      "name": "sleep_ms",
+      "schedule": "dirty_io",
+      "args": [
+        {
+          "name": "milliseconds",
+          "type": "i64"
+        }
+      ],
+      "returns": {
+        "result": {
+          "ok": "i64",
+          "error": [
+            "invalid_duration"
+          ]
+        }
+      }
+    }
+  ]
+}

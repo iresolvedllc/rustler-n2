@@ -1,0 +1,14 @@
+conformance/elixir/_build/
+conformance/elixir/deps/
+conformance/elixir/test/generated/
+conformance/erlang/_build/
+conformance/erlang/_load_validation_build/
+conformance/erlang/_scheduler_build/
+conformance/gleam/build/
+conformance/gleam/src/walking_skeleton_*.gleam
+conformance/gleam/src/walking_skeleton_*_nif.erl
+conformance/gleam/src/nif_interop.gleam
+conformance/gleam/src/nif_interop_gleam_ffi.erl
+conformance/gleam/test/walking_skeleton_*_conformance_test.gleam
+native/walking_skeleton_zig/.zig-cache/
+native/walking_skeleton_zig/zig-out/

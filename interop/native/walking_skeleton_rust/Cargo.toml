@@ -1,0 +1,13 @@
+[package]
+name = "walking_skeleton_rust_nif"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[lib]
+name = "walking_skeleton_rust_nif"
+path = "src/lib.rs"
+crate-type = ["cdylib"]
+
+[dependencies]
+rustler = { path = "../../../rustler" }
