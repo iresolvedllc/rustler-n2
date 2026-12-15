@@ -6,6 +6,7 @@ use syn::{Ident, Result, Token};
 #[derive(Debug)]
 pub struct InitMacroInput {
     name: syn::Lit,
+    validate: TokenStream,
     load: TokenStream,
 }
 
@@ -14,9 +15,14 @@ impl Parse for InitMacroInput {
         let name = syn::Lit::parse(input)?;
 
         let options = parse_expr_assigns(input);
-        let load = extract_option(options, "load");
+        let validate = extract_option(&options, "validate");
+        let load = extract_option(&options, "load");
 
-        Ok(InitMacroInput { name, load })
+        Ok(InitMacroInput {
+            name,
+            validate,
+            load,
+        })
     }
 }
 
@@ -32,12 +38,12 @@ fn parse_expr_assigns(input: ParseStream) -> Vec<syn::ExprAssign> {
     vec
 }
 
-fn extract_option(args: Vec<syn::ExprAssign>, name: &str) -> TokenStream {
-    for syn::ExprAssign { left, right, .. } in args.into_iter() {
-        if let syn::Expr::Path(syn::ExprPath { path, .. }) = &*left {
+fn extract_option(args: &[syn::ExprAssign], name: &str) -> TokenStream {
+    for syn::ExprAssign { left, right, .. } in args {
+        if let syn::Expr::Path(syn::ExprPath { path, .. }) = &**left {
             if let Some(ident) = path.get_ident() {
                 if *ident == name {
-                    let value = *right;
+                    let value = right;
                     return quote!(Some(#value));
                 }
             }
@@ -51,6 +57,7 @@ fn extract_option(args: Vec<syn::ExprAssign>, name: &str) -> TokenStream {
 impl From<InitMacroInput> for proc_macro2::TokenStream {
     fn from(input: InitMacroInput) -> Self {
         let name = input.name;
+        let validate = input.validate;
         let load = input.load;
 
         let inner = quote! {
@@ -69,6 +76,13 @@ impl From<InitMacroInput> for proc_macro2::TokenStream {
                     unsafe {
                         let mut env = rustler::Env::new_init_env(&env, env);
                         let load_info = rustler::Term::new(env, load_info);
+
+                        let valid = #validate.map_or(true, |inner| {
+                            rustler::codegen_runtime::handle_nif_init_call(inner, env, load_info) == 0
+                        });
+                        if !valid {
+                            return 1;
+                        }
 
                         if !rustler::codegen_runtime::ResourceRegistration::register_all_collected(env).is_ok() {
                             return 1;

@@ -47,12 +47,20 @@ enum RustlerAttr {
 ///     a / b
 /// }
 ///
+/// fn validate(_env: Env, _load_info: Term) -> bool {
+///     true
+/// }
+///
 /// fn load(env: Env, _term: Term) -> bool {
 ///     true
 /// }
 ///
-/// rustler::init!("Elixir.Math", load = load);
+/// rustler::init!("Elixir.Math", validate = validate, load = load);
 /// ```
+///
+/// `validate` runs before resource types are registered. Returning `false` (or
+/// panicking) aborts the NIF load. Use it to check load information before any
+/// irreversible registration happens. `load` runs after resource registration.
 #[proc_macro]
 pub fn init(input: TokenStream) -> TokenStream {
     let input = syn::parse_macro_input!(input as init::InitMacroInput);
