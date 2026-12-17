@@ -1,0 +1,5 @@
+error: Unsupported macro attribute. Expecting register or name.
+ --> tests/ui/resource-impl-unsupported-attribute.rs:5:17
+  |
+5 | #[resource_impl(bogus)]
+  |                 ^^^^^

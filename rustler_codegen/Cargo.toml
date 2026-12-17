@@ -20,3 +20,6 @@ proc-macro2 = "1.0"
 
 [dev-dependencies]
 trybuild = "1.0"
+# For trybuild pass/compile-fail tests that exercise the derive macros
+# together with the runtime types they generate code against.
+rustler = { path = "../rustler" }
