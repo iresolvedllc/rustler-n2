@@ -92,6 +92,17 @@ defmodule RustlerTest.PrimitivesTest do
     i = 170_141_183_460_469_231_731_687_303_715_884_105_727
     assert i == RustlerTest.echo_i128(i)
 
+    # Regression (found by property testing): a negative bignum whose magnitude
+    # exceeds i128::MAX used to decode into a wrong *positive* value via
+    # release-mode wraparound instead of being rejected.
+    assert_raise ArgumentError, fn ->
+      RustlerTest.echo_i128(-170_142_734_217_307_014_000_000_000_000_000_000_000)
+    end
+
+    assert_raise ArgumentError, fn ->
+      RustlerTest.echo_i128(-170_141_183_460_469_231_731_687_303_715_884_105_729)
+    end
+
     # u128::MAX
     i = 0xFFFF_FFFF_FFFF_FFFF_FFFF_FFFF_FFFF_FFFF
     assert_raise ArgumentError, fn -> RustlerTest.echo_i128(:non_int) end

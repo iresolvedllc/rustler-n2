@@ -49,35 +49,33 @@ crate::atoms! {
 }
 
 fn decode_big_integer(input: &[u8]) -> NifResult<BigInt> {
-    if Some(&EXTERNAL_TERM_FORMAT_VERSION) != input.first() {
-        return Err(Error::BadArg);
-    }
+    match input {
+        [EXTERNAL_TERM_FORMAT_VERSION, SMALL_INTEGER, value] => Ok(BigInt::from(*value)),
 
-    match input[1] {
-        SMALL_INTEGER => Ok(BigInt::from(input[2])),
-
-        INTEGER => Ok(BigInt::from_signed_bytes_be(&input[2..6])),
-
-        SMALL_BIG_EXT => {
-            let n = input[2] as usize;
-            let sign = if input[3] == 0 {
-                Sign::Plus
-            } else {
-                Sign::Minus
-            };
-
-            Ok(BigInt::from_bytes_le(sign, &input[4..n + 4]))
+        [EXTERNAL_TERM_FORMAT_VERSION, INTEGER, b0, b1, b2, b3] => {
+            Ok(BigInt::from_signed_bytes_be(&[*b0, *b1, *b2, *b3]))
         }
 
-        LARGE_BIG_EXT => {
-            let n = u32::from_be_bytes([input[2], input[3], input[4], input[5]]) as usize;
-            let sign = if input[6] == 0 {
-                Sign::Plus
-            } else {
-                Sign::Minus
-            };
+        [EXTERNAL_TERM_FORMAT_VERSION, SMALL_BIG_EXT, n, sign, rest @ ..] => {
+            let n = *n as usize;
+            if rest.len() < n {
+                return Err(Error::BadArg);
+            }
 
-            Ok(BigInt::from_bytes_le(sign, &input[7..n + 7]))
+            let sign = if *sign == 0 { Sign::Plus } else { Sign::Minus };
+
+            Ok(BigInt::from_bytes_le(sign, &rest[..n]))
+        }
+
+        [EXTERNAL_TERM_FORMAT_VERSION, LARGE_BIG_EXT, b0, b1, b2, b3, sign, rest @ ..] => {
+            let n = u32::from_be_bytes([*b0, *b1, *b2, *b3]) as usize;
+            if rest.len() < n {
+                return Err(Error::BadArg);
+            }
+
+            let sign = if *sign == 0 { Sign::Plus } else { Sign::Minus };
+
+            Ok(BigInt::from_bytes_le(sign, &rest[..n]))
         }
 
         _ => Err(Error::BadArg),
@@ -118,6 +116,23 @@ impl<'a> Decoder<'a> for BigInt {
     }
 }
 
+/// Fuzzing/verification entry point for the pure ETF byte decoder.
+///
+/// The decoder is fully total: for *any* byte input it must return `Ok` or
+/// `Err(BadArg)`, never panic. This wrapper exists so the fuzzing harness
+/// (`fuzz/`) and the Kani harnesses can exercise the same code path the
+/// `Decoder::decode` implementation uses, without needing a live BEAM env.
+#[doc(hidden)]
+pub fn decode_big_integer_bytes(input: &[u8]) -> NifResult<BigInt> {
+    decode_big_integer(input)
+}
+
+/// Fuzzing entry point for the pure ETF byte encoder.
+#[doc(hidden)]
+pub fn encode_big_integer_for_fuzzing(big_int: &BigInt) -> Vec<u8> {
+    encode_big_integer(big_int)
+}
+
 impl Encoder for BigInt {
     fn encode<'c>(&self, env: Env<'c>) -> Term<'c> {
         // Returns error tuple if the encode_big_integer returns invalid ETF bytes
@@ -135,7 +150,6 @@ fn decode_small_int() {
     let data = [131, 97, 3];
 
     let expected = BigInt::from(3);
-
     assert_eq!(expected, decode_big_integer(&data).unwrap());
 }
 
@@ -348,4 +362,81 @@ fn encode_negative_large_big_int() {
     let input = BigInt::from(-17).pow(613);
 
     assert_eq!(expected, encode_big_integer(&input));
+}
+
+// Regression tests: malformed/truncated ETF input must be *rejected*, never
+// panic. These byte sequences previously indexed out of bounds.
+#[test]
+fn decode_truncated_inputs_are_rejected_not_panicking() {
+    let truncated_inputs: Vec<&[u8]> = vec![
+        &[],                             // empty
+        &[131],                          // version only
+        &[131, 97],                      // SMALL_INTEGER, missing value
+        &[131, 98],                      // INTEGER, missing bytes
+        &[131, 98, 0, 0, 0],             // INTEGER, one byte short
+        &[131, 110],                     // SMALL_BIG_EXT, missing length/sign
+        &[131, 110, 16],                 // missing sign
+        &[131, 110, 16, 0],              // sign but no magnitude
+        &[131, 110, 16, 0, 1, 2, 3],     // magnitude shorter than declared
+        &[131, 111],                     // LARGE_BIG_EXT, missing length
+        &[131, 111, 0, 0, 0],            // LARGE_BIG_EXT, short length
+        &[131, 111, 0, 0, 0, 4, 0],      // sign but no magnitude
+        &[131, 111, 0, 0, 0, 255, 0, 1], // magnitude shorter than declared
+        &[131, 255, 1, 2, 3],            // unknown tag
+        &[130, 97, 3],                   // wrong ETF version
+    ];
+
+    for input in truncated_inputs {
+        let result = decode_big_integer(input);
+        assert!(
+            matches!(result, Err(Error::BadArg)),
+            "expected Err(BadArg) for {input:?}, got {result:?}"
+        );
+    }
+}
+
+#[test]
+fn decode_oversized_large_big_declares_rejection_not_panic() {
+    // LARGE_BIG_EXT declaring 4 GiB of magnitude with a short buffer.
+    let input = [131u8, 111, 0xFF, 0xFF, 0xFF, 0xFF, 0, 1, 2];
+    assert!(matches!(decode_big_integer(&input), Err(Error::BadArg)));
+}
+
+// Bounded verification harnesses for the pure ETF codec (Kani).
+//
+// `decode_big_integer` is total over arbitrary bytes: these harnesses turn
+// that claim into a bounded proof — for any input the decoder either returns
+// `Ok` or `Err(BadArg)` and never panics (no out-of-bounds slicing, no
+// overflow in the magnitude/sign handling), and any successfully decoded
+// value round-trips through the encoder.
+#[cfg(kani)]
+mod kani_harness {
+    use super::*;
+
+    #[kani::proof]
+    fn decode_is_total_over_arbitrary_bytes() {
+        let bytes: [u8; 16] = kani::any();
+        let _ = decode_big_integer(&bytes);
+        // No assertion beyond "must not panic": termination + absence of
+        // arithmetic overflow and bounds violations is the property.
+    }
+
+    #[kani::proof]
+    fn small_big_roundtrip() {
+        // Constrain to SMALL_BIG_EXT inputs with a bounded magnitude length
+        // and a sign byte, so the harness verifies the encode/decode inverse
+        // property on the interesting branch.
+        let mut bytes: [u8; 8] = kani::any();
+        bytes[0] = EXTERNAL_TERM_FORMAT_VERSION;
+        bytes[1] = SMALL_BIG_EXT;
+        bytes[2] = 4; // magnitude length
+        let sign: u8 = kani::any();
+        bytes[3] = if sign > 0 { 1 } else { 0 };
+
+        if let Ok(value) = decode_big_integer(&bytes) {
+            let encoded = encode_big_integer(&value);
+            let decoded = decode_big_integer(&encoded);
+            kani::assert(decoded == Ok(value), "encode/decode round-trip");
+        }
+    }
 }
