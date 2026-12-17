@@ -1,50 +1,41 @@
-# Rustler
+# Rustler N2
 
-[Documentation](https://docs.rs/rustler/latest/rustler) | [Getting Started](https://github.com/rusterlium/rustler/blob/master/README.md#getting-started) | [Example](https://github.com/rusterlium/NifIo)
+[![NIF interop](https://github.com/iresolvedllc/rustler-n2/actions/workflows/interop.yml/badge.svg)](https://github.com/iresolvedllc/rustler-n2/actions/workflows/interop.yml)
+[![Last Updated](https://img.shields.io/github/last-commit/iresolvedllc/rustler-n2.svg)](https://github.com/iresolvedllc/rustler-n2/commits/master)
 
-[![GitHub Actions Workflow Status](https://img.shields.io/github/actions/workflow/status/rusterlium/rustler/main.yml)](https://github.com/rusterlium/rustler/actions/workflows/main.yml)
-[![Hex.pm package version](https://img.shields.io/hexpm/v/rustler.svg)](https://hex.pm/packages/rustler)
-[![Crates.io package version](https://img.shields.io/crates/v/rustler.svg)](https://crates.io/crates/rustler)
-[![Last Updated](https://img.shields.io/github/last-commit/rusterlium/rustler.svg)](https://github.com/rusterlium/rustler/commits/master)
+Rustler N2 is a GitHub-only variant of [Rustler](https://github.com/rusterlium/rustler) for writing BEAM Native Implemented Functions (NIFs). Its goal is full, first-class support for:
 
-Rustler is a library for writing Erlang NIFs in safe Rust code. That means
-there should be no ways to crash the BEAM (Erlang VM). The library provides
-facilities for generating the boilerplate for interacting with the BEAM,
-handles encoding and decoding of Erlang terms, and catches rust panics before
-they unwind into C.
+**Native backends:** Rust and Zig  
+**BEAM frontends:** Erlang, Gleam, and Elixir
 
-The library provides functionality for both Erlang and Elixir, however Elixir
-is favored as of now.
+Rust's safety guarantees and Rustler's ergonomics remain central, but Rust is no longer the only native backend. Rust and Zig are peer implementations behind one contract-driven interop layer, and every NIF is validated against the same shared conformance corpus through Erlang, Elixir, and Gleam wrappers.
 
-#### Features
+Rustler N2 is **not published to Hex.pm or crates.io**. It is distributed only from this GitHub repository, so consume it as a Git dependency (see [Getting started](#getting-started)).
 
-**Safety**  
-The code you write in a Rust NIF should never be able to crash the BEAM.
+## What the N2 variant adds
 
-**Interop**  
-Decoding and encoding rust values into Erlang terms is as easy as a function call.
+- **Contract-driven NIF generation** — a language-neutral JSON contract and case corpus describe functions, types, resources, and scheduling. `nifgen` validates them and emits backend- and frontend-specific glue for Rust, Zig, Erlang, Elixir, and Gleam.
+- **Zig as a peer backend** — the `interop/native/zig_nif` runtime is a standalone NIF surface that does not link Rust, Rustler, or any generated Rust code. It hides `erl_nif.h` behind a checked Zig API with fallible decoding, owned-copy binary output, guarded locks, typed resource destructors, and generated NIF entry tables.
+- **Three supported frontends** — generated Erlang modules, Elixir modules, and Gleam wrappers share the same contract semantics. Every wrapper delegates validation to the generated native entry point, so bypassing the wrapper does not bypass checks.
+- **Validated NIF loads** — generated modules pass a load manifest to the native load callback. The manifest records contract name, version, hash, schema version, adapter ABI version, backend, and raw module. A mismatched manifest rejects the load before any resource types are registered, leaves the module unloaded, and can be retried with a valid manifest. Rustler's `rustler::init!` accepts a `validate = function` hook for this pre-registration check.
+- **Scheduling classes in the contract** — functions declare `normal`, `dirty_cpu`, or `dirty_io`. Generated Zig adapters place the flags directly in the NIF table; Rust load-time validation compares the contract's expected names, arities, and scheduler flags with the compiled `#[rustler::nif]` registrations.
+- **Shared conformance testing** — one conformance corpus drives both backends through EUnit (Erlang), ExUnit (Elixir), and Gleeunit (Gleam), covering arithmetic boundaries, malformed raw calls, multi-step resource lifecycle scripts, concurrency, GC stress, cross-module resource isolation, load rejection and retry, and dirty-scheduler responsiveness.
 
-**Type composition**  
-Making a Rust struct encodable and decodable to Erlang or Elixir can be done with a single attribute.
+## Current status
 
-**Resource objects**  
-Enables you to safely pass a reference to a Rust struct into Erlang code. The struct will be automatically dropped when it's no longer referenced.
+The interop layer is an executable walking skeleton, not yet a production guarantee. Today it proves the full pipeline end to end:
 
-#### Getting started
+- Contract functions over `i64`, `binary`, `unit`, owned resources, and closed-set `{ok, Value} | {error, Reason}` results.
+- Concurrent resource methods, explicit close, destructor-on-GC, and rejection of handles from other native modules.
+- Generated Erlang, Elixir, and Gleam wrappers plus tests, checked for staleness in CI.
+- Load-manifest validation and dirty-I/O scheduler responsiveness tested across both backends and all three frontends.
+- CI coverage on OTP 27 and 29, Elixir 1.18, Gleam 1.19, Rust stable, and Zig 0.17.1 in Debug, ReleaseSafe, and ReleaseFast modes.
 
-The easiest way of getting started is the [rustler Elixir library](https://hex.pm/packages/rustler).
+See [`interop/README.md`](interop/README.md) for the detailed design, contract subset, test matrix, and the ordered list of remaining reliability work before full support is claimed.
 
-- Add the [rustler Elixir library](https://hex.pm/packages/rustler) as a
-  dependency of your project.
-- Run `mix rustler.new` to generate a new NIF in your project. Follow the
-  instructions.
-- If you are already using [`serde`](https://serde.rs) and/or have been using
-  `serde_rustler` before, please enable the `serde` feature in your NIF crate's
-  `Cargo.toml` on the `rustler` dependency.
+## What it looks like
 
-#### What it looks like
-
-This is the code for a minimal NIF that adds two numbers and returns the result.
+A regular Rust NIF still looks like a Rustler NIF:
 
 ```rust
 #[rustler::nif]
@@ -55,51 +46,80 @@ fn add(a: i64, b: i64) -> i64 {
 rustler::init!("Elixir.Math");
 ```
 
-#### Minimal Supported Rust Version (MSRV)
+Contract-backed NIFs additionally get generated wrappers for every frontend and a manifest check at load time. Given a contract function such as `add(i64, i64) -> i64`, `nifgen` emits the Rust manifest glue, the Zig adapter and NIF table, and the Erlang, Elixir, and Gleam modules and tests. The Rust and Zig implementations provide the handler bodies; the generated code stays in sync with the contract.
 
-Rustler currently has a minimal supported Rust version (MSRV) of 1.91. This
-is the configured version in `.clippy.toml`.
+## Getting started
 
-#### Supported OTP and Elixir Versions
+Rustler N2 is consumed directly from GitHub.
 
-Rustler aims to support the newest three major OTP versions as well as newest three minor Elixir versions.
+For an Elixir project, depend on the Mix package from this repository:
 
-#### Supported NIF version
+```elixir
+defp deps do
+  [
+    {:rustler, github: "iresolvedllc/rustler-n2", sparse: "rustler_mix"}
+  ]
+end
+```
 
-The minimal supported NIF version for a library should be defined via Cargo
-features. The default is currently `2.17` (Erlang/OTP 26).
-To use features from NIF version `2.18` (Erlang/OTP 29), the respective feature
-flag has to be enabled on the dependency:
+For a NIF crate, depend on `rustler` from this repository:
 
 ```toml
 [dependencies]
-rustler = { version = "...", features = ["nif_version_2_18"] }
+rustler = { git = "https://github.com/iresolvedllc/rustler-n2" }
 ```
 
-To target an older NIF version, disable default features and explicitly enable
-the required version:
+To explore the Rust/Zig interop layer and its generated Erlang, Elixir, and Gleam wrappers, run the conformance suite from the repository root:
+
+```sh
+just interop-generate          # regenerate wrappers and conformance tests
+just interop-check-generated   # verify generated files are current
+just interop-build             # build the Rust cdylib and Zig ReleaseSafe cdylib
+just interop-test              # generated checks, builds, Zig unit tests, all frontends
+```
+
+### Requirements for the interop layer
+
+- Erlang/OTP 27 or newer (`nifgen` uses OTP's `json` module) and `erl_nif.h` from the active Erlang installation
+- Elixir 1.18 and Gleam 1.19 for the Mix and Gleam conformance projects
+- Rust stable (MSRV 1.91) and Zig 0.17.1
+- [`just`](https://github.com/casey/just) for the repository recipes
+
+Per-frontend commands and native artifact overrides are documented in [`interop/README.md`](interop/README.md#commands).
+
+### Supported Rustler features and NIF versions
+
+The core `rustler` crate retains upstream Rustler's API and feature set, including derive-based term encoding/decoding, resource objects, `serde` support, big integers, and panic catching before unwinding into C.
+
+- **MSRV:** Rust 1.91
+- **OTP/Elixir:** aims to support the newest three major OTP versions and newest three minor Elixir versions
+- **NIF version:** defaults to `2.17` (Erlang/OTP 26). Enable `nif_version_2_18` for Erlang/OTP 29 features, or disable default features and select an older version explicitly:
 
 ```toml
 [dependencies]
-rustler = { version = "...", default-features = false, features = ["nif_version_2_15"] }
+rustler = { git = "https://github.com/iresolvedllc/rustler-n2", default-features = false, features = ["nif_version_2_15"] }
 ```
 
-#### Community
+## Repository layout
 
-You can find us in the `#rustler:matrix.org` channel on [Matrix](https://matrix.to/#/#rustler:matrix.org)
-or in the `#rustler` channel in [the Elixir lang Slack](https://elixir-slackin.herokuapp.com/).
+```text
+rustler/             Rustler core library and OTP headers
+rustler_codegen/    procedural macros for Rustler
+rustler_mix/         Mix compiler and project generator
+rustler_tests/       Rustler language and runtime tests
+rustler_benchmarks/  Rustler benchmarks
+interop/             contract-driven Rust/Zig <-> Erlang/Elixir/Gleam interop
+```
 
-#### License
+## License and attribution
+
+Rustler N2 is a fork of [Rustler](https://github.com/rusterlium/rustler), originally created by Hansihe and the Rustler contributors, and is maintained by [iResolved, LLC](https://github.com/iresolvedllc).
 
 Licensed under either of
 
-- Apache License, Version 2.0, ([LICENSE-APACHE](LICENSE-APACHE) or http://www.apache.org/licenses/LICENSE-2.0)
+- Apache License, Version 2.0 ([LICENSE-APACHE](LICENSE-APACHE) or http://www.apache.org/licenses/LICENSE-2.0)
 - MIT license ([LICENSE-MIT](LICENSE-MIT) or http://opensource.org/licenses/MIT)
 
 at your option.
 
-##### Contribution
-
-Unless you explicitly state otherwise, any contribution intentionally submitted
-for inclusion in the work by you, as defined in the Apache-2.0 license, shall be
-dual licensed as above, without any additional terms or conditions.
+Unless you explicitly state otherwise, any contribution intentionally submitted for inclusion in the work by you, as defined in the Apache-2.0 license, shall be dual licensed as above, without any additional terms or conditions.
