@@ -23,6 +23,9 @@ fn raw_echo_binary(_arg1: Dynamic) -> Dynamic
 @external(erlang, "walking_skeleton_zig_nif", "sleep_ms")
 fn raw_sleep_ms(_arg1: Dynamic) -> Dynamic
 
+@external(erlang, "walking_skeleton_zig_nif", "echo_binary")
+fn raw_ok_echo_binary(_data: BitArray) -> BitArray
+
 pub fn add_positive_test() {
   nif.ensure_loaded()
   nif.add(20, 22) |> should.equal(Ok(42))
@@ -174,5 +177,155 @@ pub fn counters_are_independent_test() {
 pub fn sleep_ms_rejects_atom_test() {
   nif.ensure_loaded()
   nif_interop.assert_badarg(fn() { raw_sleep_ms(nif_interop.atom_("not_an_integer")) })
+}
+
+pub fn rand_20261216_0_test() {
+  nif.ensure_loaded()
+  nif.add(-9223372036854775808, 0) |> should.equal(Ok(-9223372036854775808))
+}
+
+pub fn rand_20261216_1_test() {
+  nif.ensure_loaded()
+  nif.add(9223372036854775807, 0) |> should.equal(Ok(9223372036854775807))
+}
+
+pub fn rand_20261216_2_test() {
+  nif.ensure_loaded()
+  nif.add(9223372036854775807, 1) |> should.equal(Error(nif.AddOverflow))
+}
+
+pub fn rand_20261216_3_test() {
+  nif.ensure_loaded()
+  nif.add(-9223372036854775808, -1) |> should.equal(Error(nif.AddOverflow))
+}
+
+pub fn rand_20261216_4_test() {
+  nif.ensure_loaded()
+  nif.add(9223372036854775807, -1) |> should.equal(Ok(9223372036854775806))
+}
+
+pub fn rand_20261216_5_test() {
+  nif.ensure_loaded()
+  nif.add(-9223372036854775808, 1) |> should.equal(Ok(-9223372036854775807))
+}
+
+pub fn rand_20261216_6_test() {
+  nif.ensure_loaded()
+  nif.add(-1598802073205209246, -2734418905369685689) |> should.equal(Ok(-4333220978574894935))
+}
+
+pub fn rand_20261216_7_test() {
+  nif.ensure_loaded()
+  nif.add(-6361268665276521878, -1381850699805134060) |> should.equal(Ok(-7743119365081655938))
+}
+
+pub fn rand_20261216_8_test() {
+  nif.ensure_loaded()
+  nif.add(-1619513039508568524, -5859172825825014097) |> should.equal(Ok(-7478685865333582621))
+}
+
+pub fn rand_20261216_9_test() {
+  nif.ensure_loaded()
+  nif.add(7503459872234531199, -2692123832323213123) |> should.equal(Ok(4811336039911318076))
+}
+
+pub fn rand_20261216_10_test() {
+  nif.ensure_loaded()
+  nif.add(-5882140067818467805, -8016567850078618361) |> should.equal(Error(nif.AddOverflow))
+}
+
+pub fn rand_20261216_11_test() {
+  nif.ensure_loaded()
+  nif.echo_binary(nif_interop.b64("")) |> should.equal(nif_interop.b64(""))
+}
+
+pub fn rand_20261216_12_test() {
+  nif.ensure_loaded()
+  nif.echo_binary(nif_interop.b64("AAAAAAAAAAAAAAA=")) |> should.equal(nif_interop.b64("AAAAAAAAAAAAAAA="))
+}
+
+pub fn rand_20261216_13_test() {
+  nif.ensure_loaded()
+  nif.echo_binary(nif_interop.b64("/4D+/4D+/4D+/4D+/4D+/4D+/4D+/4D+/4D+/4D+/4D+/4D+/4D+/4D+/4D+/4D+")) |> should.equal(nif_interop.b64("/4D+/4D+/4D+/4D+/4D+/4D+/4D+/4D+/4D+/4D+/4D+/4D+/4D+/4D+/4D+/4D+"))
+}
+
+pub fn rand_20261216_14_test() {
+  nif.ensure_loaded()
+  nif.echo_binary(nif_interop.b64("2FsToQP50q1vhRhIA2Jll1Gs24ie4ZYSxGbddjrx5zdsSFX/3Qw77gFe33hl5GPkJ5r7a6r6hSymttd7K/I+LgRGlmCshm961M1zoE+2qJgi3H3j4P0jRZ04yXMf7HoMqxPweuRVnWg9LZqxgOFShuRXBVWhGECXjbLpbRsl0a6uvRrtENifx55ikxK1p5npTM/DmMYdSUZCwfDG+mXSID8Hng/4hKBksHtu01Vgl/T5Dekd4u+1bIzYoajrzHilYP1dP+LX6wKgOf4rlcqhojARqvuTA9JaSJSbjeXW3JUUtGHlzeBm9itCxtZlxfnvRnb07GvhS5/PgyYt2lDpUrTRShT45RX4XGV6xCGuKXXZm0GLy76GoHYucn5sNEwMFo+w3l4wo9ocEOPj5Xo08nzB4uOP/qIYLUaOkkFgWvNDhOitTEzJPXvFxdWc+7pncObxGROr+MP4nTz2PejssD8UCP1vSGG5wYxMRho11UVwqoV4+5vFzjrloZEJxumKZCX483RISNEmANsMaxQ73ZymBAtcaBWkBnz2NFUoZmIoKpCKa4MIqMEAl2HzmGqqr8EC6GeZbXfNN28bjYenr1Y0/jE0fhGCLufW+Hv0KBxyZTfCV/CMcOZQ")) |> should.equal(nif_interop.b64("2FsToQP50q1vhRhIA2Jll1Gs24ie4ZYSxGbddjrx5zdsSFX/3Qw77gFe33hl5GPkJ5r7a6r6hSymttd7K/I+LgRGlmCshm961M1zoE+2qJgi3H3j4P0jRZ04yXMf7HoMqxPweuRVnWg9LZqxgOFShuRXBVWhGECXjbLpbRsl0a6uvRrtENifx55ikxK1p5npTM/DmMYdSUZCwfDG+mXSID8Hng/4hKBksHtu01Vgl/T5Dekd4u+1bIzYoajrzHilYP1dP+LX6wKgOf4rlcqhojARqvuTA9JaSJSbjeXW3JUUtGHlzeBm9itCxtZlxfnvRnb07GvhS5/PgyYt2lDpUrTRShT45RX4XGV6xCGuKXXZm0GLy76GoHYucn5sNEwMFo+w3l4wo9ocEOPj5Xo08nzB4uOP/qIYLUaOkkFgWvNDhOitTEzJPXvFxdWc+7pncObxGROr+MP4nTz2PejssD8UCP1vSGG5wYxMRho11UVwqoV4+5vFzjrloZEJxumKZCX483RISNEmANsMaxQ73ZymBAtcaBWkBnz2NFUoZmIoKpCKa4MIqMEAl2HzmGqqr8EC6GeZbXfNN28bjYenr1Y0/jE0fhGCLufW+Hv0KBxyZTfCV/CMcOZQ"))
+}
+
+pub fn rand_20261216_15_test() {
+  nif.ensure_loaded()
+  nif.echo_binary(nif_interop.b64("Aqkp0KuGJc2mGciKfeNKfKPgDLC50LWwWZc3k95k6+2vzVF57RlzOv9duYYEq2aghRIUvt6xK/qVJDHkTobTZbzrx9JDrHQPWf9wr+xX9vSN34xQW90nA6hjG4uyYTcZ9vVAsvZ2YwZ9hSEzu5vXtEV1xJia5KEXMDDKB6x7ZJ/ZWj1uvelzKZm80nQ=")) |> should.equal(nif_interop.b64("Aqkp0KuGJc2mGciKfeNKfKPgDLC50LWwWZc3k95k6+2vzVF57RlzOv9duYYEq2aghRIUvt6xK/qVJDHkTobTZbzrx9JDrHQPWf9wr+xX9vSN34xQW90nA6hjG4uyYTcZ9vVAsvZ2YwZ9hSEzu5vXtEV1xJia5KEXMDDKB6x7ZJ/ZWj1uvelzKZm80nQ="))
+}
+
+pub fn rand_20261216_16_test() {
+  nif.ensure_loaded()
+  nif.echo_binary(nif_interop.b64("i8RZLOePqJFrBRyseB21jFVwzoDJHq9Pq8tuYr7VrERISA0Xwcz4IpTLRsGzxWYi0bkibRDmopVszdBJeZfSu+A4MrSSf8Ru5hD/qUbtmd4uGgQTR0imt1hEmIDRsvVJQlSpAo1yCgtEhXdqdqDVktw4WtfWyTH5nlrqjwz7DYOLYQ7m7Jm1uTM8zVm5dJa7IqviZlEJg4fJEAe7bAYsZMJh7aNoYqnvezCy3IcqVj7TpLO57Fosf7aVeShcNYvzfTGDMB/8WpBD6e7HU/3QVT8qW9PQfEdu9pc/C7q+eQC25kxQ6klHkNpq+pqfRq18JsXRxSO02klmxtrQLY/zk6o79K0oBapq9c8+eaRjM5BhFIrvsSVRCeeXMgd7Fu2dgOjkWltMe5tSkFcoaVzxBxCb9SLcBGQ0mYz3hTxgZ6f1u3vSqsyspBvInMiWk1yr7vJ0WlUtbD7Gx/25H5rBpQzcYktD52n9H1OVjzoTMMLliVuc6U5a02EUEKsTMwdKhzPceBZV6IFNbt9qiGwnNRZSLUlmOlGWuRmy3WsVIPh+01bjK/cC7y/RL8lWpoi3HWjZEJqCICYfndh3r/sdXZzhE/gfW8dSIcnyJj3+fQZ2+9+4Yl2u1MhHufAFDWGd3RrVs2mEg8Cdayuc8xMYpYwVp/3rTg0KgVz3JYj6PbBQ6vfu+E9oBr/okYN5G3uLt80z2Qj4ggWbUIX44A32Q73zuTUy5WQOm3Tl9/juart+cei+US5MQLePBjtWYmo/66dfgC9eaItjmC5o2Ac6RTMJIPSePDOfIzVi42KsC0vxN4QoWkgnICndD0xzSB8vKQJL9uua1cLYPpGkNAv5G4PHDGIUNf4y9gQ/")) |> should.equal(nif_interop.b64("i8RZLOePqJFrBRyseB21jFVwzoDJHq9Pq8tuYr7VrERISA0Xwcz4IpTLRsGzxWYi0bkibRDmopVszdBJeZfSu+A4MrSSf8Ru5hD/qUbtmd4uGgQTR0imt1hEmIDRsvVJQlSpAo1yCgtEhXdqdqDVktw4WtfWyTH5nlrqjwz7DYOLYQ7m7Jm1uTM8zVm5dJa7IqviZlEJg4fJEAe7bAYsZMJh7aNoYqnvezCy3IcqVj7TpLO57Fosf7aVeShcNYvzfTGDMB/8WpBD6e7HU/3QVT8qW9PQfEdu9pc/C7q+eQC25kxQ6klHkNpq+pqfRq18JsXRxSO02klmxtrQLY/zk6o79K0oBapq9c8+eaRjM5BhFIrvsSVRCeeXMgd7Fu2dgOjkWltMe5tSkFcoaVzxBxCb9SLcBGQ0mYz3hTxgZ6f1u3vSqsyspBvInMiWk1yr7vJ0WlUtbD7Gx/25H5rBpQzcYktD52n9H1OVjzoTMMLliVuc6U5a02EUEKsTMwdKhzPceBZV6IFNbt9qiGwnNRZSLUlmOlGWuRmy3WsVIPh+01bjK/cC7y/RL8lWpoi3HWjZEJqCICYfndh3r/sdXZzhE/gfW8dSIcnyJj3+fQZ2+9+4Yl2u1MhHufAFDWGd3RrVs2mEg8Cdayuc8xMYpYwVp/3rTg0KgVz3JYj6PbBQ6vfu+E9oBr/okYN5G3uLt80z2Qj4ggWbUIX44A32Q73zuTUy5WQOm3Tl9/juart+cei+US5MQLePBjtWYmo/66dfgC9eaItjmC5o2Ac6RTMJIPSePDOfIzVi42KsC0vxN4QoWkgnICndD0xzSB8vKQJL9uua1cLYPpGkNAv5G4PHDGIUNf4y9gQ/"))
+}
+
+pub fn rand_20261216_17_test() {
+  nif.ensure_loaded()
+  nif.echo_binary(nif_interop.b64("ZFeY1iILkgmG0kIDf6NMNV9HsnJg4ngkw35Vi0xUUKabh6ns/hPvXkk9dKpnKZTMf4npWeTgLELb8qnsLXZVFqRaWb3GR2nmF1YKq3iSdQdCVwNOv16MQCmiOtJy7pE1oRzmzhScKefwUT8hGAWRY7Hci78wgRPrK4CV1GH/YizqLyrgozNv/1lg4UrzeI8s6aVEuaaG6GAP2IQROPXryptqOEpE6DEwjBaJjIMVYgkpfoK5x8zbzd7vZFn/S3qQPnE58m2mycYtqwnC4o6/RA9P9VF40UcfdSCi9iB44ujcefD/fuFtnmeqRoXgpN6zdGre+F5maTcnmqBtevT4KjbzfSUYVuUlUvj1ueHBckrpT9trQViCbPzP5q0VIpeJkefX0NtlXKhfoIwqGMdvqCdzX/d97Xd3zuF+0lMCpOdUE+pp21mxnQ++oSkjPLBB3BKhXv/59qJC4fBy1K/t8oiCBJGgwhRSKFo3AtPZoJk8hDXjXcCaqhabnXDFsVkRcPYW+WrM0tvuQ37AfAieNUqOuOIqrItl6csSf8+CHaA7RaK+nIRgXrIASZSJfMUD46ZzGpcgZ+MfuLsWtqGwKOcoC4qM7dMPNgEXUr9h/5kfeORGJwI02ctn0D3D0dHPR3bHZdnIKUU/bO9YLo9x0h7Nk5LOR1uEukdE+4g7lP0iuUkGxWqyqyBfMsMvKSc2kCkYxpCB8L1KxcZ7+u4Of8PB/A2kjEkg5JcNb2tgSTiGLX/tqL+0aH6bmMTC2TYkvl80JApWJGTJTo/584lr4MGKGotCBMwv+WIVz8liZKqY3RyeTLw0s8BP5UlyUO0Etbv0fG0t2Ywx0VOw3LMJFbHoEdhD6G52QaiYdWIMtnnYjCvKZH2M/GcM9dmpFaNQzB/YlgQ60woUg9Gep16E8qcUW6ndQXunzYxKqwgxvml4KDt2L4AA+dUleQWPYQhusN0wkn2jnLss+pigs+sIibraEDZT32CGThV6nPyeV5GdYeJNuoRCWFaSIc4tY/I2EkdXpJOg3nTZg+IOemIdfxuz73QcwRTZ8QPtjyeQhPQFb7nrIzH4Lt9loQ3RXEz2kwxfS4KsHDdWyjDgwjqJIYRUdMqWyIf7b2KMcAOTDtHU0pMt/nUI8qvZdRk3tAmjQnfpz35SnxB5sTcjmGkneO/0mTSI1gRux7ln8y/+LQIwQZJ5jTRVOw/aTjZ/8uXSzZnVd2CjMbTB/bYdE/qE3c6dNI/xGtx3ci7L0xLtHTWzIiTc/A9SfqPKqXkpdUPWAAPy3qCJoq454uwNhz7TkcV5pA6vG8gc4WS4q03q+7sofzERLDATkeWzIzR7yEpshaSYqUGfy+edE7fF6YevyQ==")) |> should.equal(nif_interop.b64("ZFeY1iILkgmG0kIDf6NMNV9HsnJg4ngkw35Vi0xUUKabh6ns/hPvXkk9dKpnKZTMf4npWeTgLELb8qnsLXZVFqRaWb3GR2nmF1YKq3iSdQdCVwNOv16MQCmiOtJy7pE1oRzmzhScKefwUT8hGAWRY7Hci78wgRPrK4CV1GH/YizqLyrgozNv/1lg4UrzeI8s6aVEuaaG6GAP2IQROPXryptqOEpE6DEwjBaJjIMVYgkpfoK5x8zbzd7vZFn/S3qQPnE58m2mycYtqwnC4o6/RA9P9VF40UcfdSCi9iB44ujcefD/fuFtnmeqRoXgpN6zdGre+F5maTcnmqBtevT4KjbzfSUYVuUlUvj1ueHBckrpT9trQViCbPzP5q0VIpeJkefX0NtlXKhfoIwqGMdvqCdzX/d97Xd3zuF+0lMCpOdUE+pp21mxnQ++oSkjPLBB3BKhXv/59qJC4fBy1K/t8oiCBJGgwhRSKFo3AtPZoJk8hDXjXcCaqhabnXDFsVkRcPYW+WrM0tvuQ37AfAieNUqOuOIqrItl6csSf8+CHaA7RaK+nIRgXrIASZSJfMUD46ZzGpcgZ+MfuLsWtqGwKOcoC4qM7dMPNgEXUr9h/5kfeORGJwI02ctn0D3D0dHPR3bHZdnIKUU/bO9YLo9x0h7Nk5LOR1uEukdE+4g7lP0iuUkGxWqyqyBfMsMvKSc2kCkYxpCB8L1KxcZ7+u4Of8PB/A2kjEkg5JcNb2tgSTiGLX/tqL+0aH6bmMTC2TYkvl80JApWJGTJTo/584lr4MGKGotCBMwv+WIVz8liZKqY3RyeTLw0s8BP5UlyUO0Etbv0fG0t2Ywx0VOw3LMJFbHoEdhD6G52QaiYdWIMtnnYjCvKZH2M/GcM9dmpFaNQzB/YlgQ60woUg9Gep16E8qcUW6ndQXunzYxKqwgxvml4KDt2L4AA+dUleQWPYQhusN0wkn2jnLss+pigs+sIibraEDZT32CGThV6nPyeV5GdYeJNuoRCWFaSIc4tY/I2EkdXpJOg3nTZg+IOemIdfxuz73QcwRTZ8QPtjyeQhPQFb7nrIzH4Lt9loQ3RXEz2kwxfS4KsHDdWyjDgwjqJIYRUdMqWyIf7b2KMcAOTDtHU0pMt/nUI8qvZdRk3tAmjQnfpz35SnxB5sTcjmGkneO/0mTSI1gRux7ln8y/+LQIwQZJ5jTRVOw/aTjZ/8uXSzZnVd2CjMbTB/bYdE/qE3c6dNI/xGtx3ci7L0xLtHTWzIiTc/A9SfqPKqXkpdUPWAAPy3qCJoq454uwNhz7TkcV5pA6vG8gc4WS4q03q+7sofzERLDATkeWzIzR7yEpshaSYqUGfy+edE7fF6YevyQ=="))
+}
+
+pub fn rand_20261216_18_test() {
+  nif.ensure_loaded()
+  nif.echo_binary(nif_interop.b64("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")) |> should.equal(nif_interop.b64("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"))
+}
+
+pub fn rand_20261216_19_test() {
+  nif.ensure_loaded()
+  nif.sleep_ms(0) |> should.equal(Ok(0))
+}
+
+pub fn rand_20261216_20_test() {
+  nif.ensure_loaded()
+  nif.sleep_ms(14) |> should.equal(Ok(14))
+}
+
+pub fn rand_20261216_21_test() {
+  nif.ensure_loaded()
+  nif.sleep_ms(44) |> should.equal(Ok(44))
+}
+
+pub fn rand_20261216_22_test() {
+  nif.ensure_loaded()
+  nif.sleep_ms(-1) |> should.equal(Error(nif.SleepMsInvalidDuration))
+}
+
+pub fn rand_20261216_23_test() {
+  nif.ensure_loaded()
+  let c = nif.counter_new(837)
+  nif.counter_add(c, -436) |> should.equal(Ok(401))
+  nif.counter_add(c, 345) |> should.equal(Ok(746))
+  nif.counter_add(c, 479) |> should.equal(Ok(1225))
+  nif.counter_add(c, 281) |> should.equal(Ok(1506))
+  nif.counter_close(c) |> should.equal(Nil)
+  nif.counter_add(c, 1) |> should.equal(Error(nif.CounterAddClosed))
+}
+
+pub fn rand_20261216_24_test() {
+  nif.ensure_loaded()
+  let c = nif.counter_new(9223372036854775721)
+  nif.counter_add(c, 939) |> should.equal(Error(nif.CounterAddOverflow))
+  nif.counter_add(c, -1) |> should.equal(Ok(9223372036854775720))
+  nif.counter_close(c) |> should.equal(Nil)
+  nif.counter_add(c, 1) |> should.equal(Error(nif.CounterAddClosed))
+}
+
+pub fn rand_20261216_25_test() {
+  nif.ensure_loaded()
+  nif_interop.ok_int(raw_add(nif_interop.int_(-45), nif_interop.int_(-555))) |> should.equal(-600)
+}
+
+pub fn rand_20261216_26_test() {
+  nif.ensure_loaded()
+  raw_ok_echo_binary(nif_interop.b64("KbT3pomLmiEam+madQCobsfGf4dvTyabv4fya8LT/t5C")) |> should.equal(nif_interop.b64("KbT3pomLmiEam+madQCobsfGf4dvTyabv4fya8LT/t5C"))
+}
+
+pub fn rand_20261216_27_test() {
+  nif.ensure_loaded()
+  nif_interop.ok_int(raw_sleep_ms(nif_interop.int_(0))) |> should.equal(0)
 }
 

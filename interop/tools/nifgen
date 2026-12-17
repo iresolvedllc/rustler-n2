@@ -5,8 +5,14 @@
 %% nifgen: contract-driven wrappers and conformance tests for native NIF modules.
 %%
 %% Usage:
-%%   nifgen generate CONTRACT CASES --backend rust|zig --out DIR
-%%   nifgen check    CONTRACT CASES --backend rust|zig --out DIR
+%%   nifgen generate CONTRACT [CASES] [--cases PATH]... --backend rust|zig --out DIR
+%%   nifgen check    CONTRACT [CASES] [--cases PATH]... --backend rust|zig --out DIR
+%%
+%% At least one cases file is required: the positional CASES, one or more
+%% repeated --cases PATH options, or both. The cases lists of all files are
+%% merged in command-line order and case ids must be unique across every file.
+%% The manifest records the combined cases hash (over the concatenated file
+%% bytes) plus every file's own hash under cases_sha256s.
 
 main(Args) ->
     try
@@ -17,28 +23,43 @@ main(Args) ->
             halt(1)
     end.
 
-run([Mode, ContractPath, CasesPath | Rest]) when Mode =:= "generate"; Mode =:= "check" ->
-    Opts = parse_opts(Rest, #{}),
+run([Mode, ContractPath | Rest]) when Mode =:= "generate"; Mode =:= "check" ->
+    {CasesPositional, OptArgs} = take_positional(Rest),
+    Opts = parse_opts(OptArgs, #{}),
     Backend = required(backend, Opts),
     Out = required(out, Opts),
     true = lists:member(Backend, ["rust", "zig"])
         orelse fail("backend must be rust or zig"),
+    CasesPaths = [Path || Path <- [CasesPositional | maps:get(cases, Opts, [])],
+                          Path =/= undefined],
+    [] =/= CasesPaths orelse fail(missing_cases_input),
     {ok, ContractBin} = file:read_file(ContractPath),
-    {ok, CasesBin} = file:read_file(CasesPath),
     Contract = decode_json(ContractBin, "contract"),
-    CasesDoc = decode_json(CasesBin, "cases"),
     Model = validate_contract(Contract),
-    Cases = validate_cases(CasesDoc, Model),
-    Files = generate_files(Model, Cases, Backend, sha256_hex(ContractBin), sha256_hex(CasesBin)),
+    CasesBins = [read_cases_bin(Path) || Path <- CasesPaths],
+    Cases = validate_cases([decode_json(Bin, "cases") || Bin <- CasesBins], Model),
+    Files = generate_files(Model, Cases, Backend, sha256_hex(ContractBin),
+                           cases_hashes(CasesBins)),
     case Mode of
         "generate" -> write_files(Out, Files);
         "check" -> check_files(Out, Files)
     end;
 run(_) ->
-    fail("usage: nifgen generate|check CONTRACT CASES --backend rust|zig --out DIR").
+    fail("usage: nifgen generate|check CONTRACT [CASES] [--cases PATH]... "
+         "--backend rust|zig --out DIR").
+
+%% The cases file may be given positionally right after CONTRACT; everything
+%% else must be an option. Exactly one positional token is accepted.
+take_positional([Arg | Rest])
+    when Arg =:= "--backend"; Arg =:= "--out"; Arg =:= "--cases" ->
+    {undefined, [Arg | Rest]};
+take_positional([Case | Rest]) -> {Case, Rest};
+take_positional([]) -> {undefined, []}.
 
 parse_opts([], Acc) -> Acc;
 parse_opts(["--backend", Value | Rest], Acc) -> parse_opts(Rest, Acc#{backend => Value});
+parse_opts(["--cases", Value | Rest], Acc) ->
+    parse_opts(Rest, Acc#{cases => maps:get(cases, Acc, []) ++ [Value]});
 parse_opts(["--out", Value | Rest], Acc) -> parse_opts(Rest, Acc#{out => Value});
 parse_opts([Other | _], _Acc) -> fail({unknown_option, Other}).
 
@@ -57,6 +78,19 @@ decode_json(Bin, Label) ->
 
 sha256_hex(Bin) ->
     binary_to_list(binary:encode_hex(crypto:hash(sha256, Bin), lowercase)).
+
+read_cases_bin(Path) ->
+    case file:read_file(Path) of
+        {ok, Bin} -> Bin;
+        Error -> fail({cases_file_not_readable, Path, Error})
+    end.
+
+%% The combined cases hash covers the concatenation of every cases file's
+%% bytes in command-line order, so a single positional CASES file hashes
+%% exactly as before. The per-file list is recorded separately in the manifest.
+cases_hashes(CasesBins) ->
+    {sha256_hex(erlang:iolist_to_binary(CasesBins)),
+     [sha256_hex(Bin) || Bin <- CasesBins]}.
 
 %% ------------------------------------------------------------------
 %% Validation
@@ -148,7 +182,8 @@ check_reserved(Name, Kind) ->
         "fn", "import", "pub", "type", "opaque", "use", "as", "with", "todo", "panic",
         "assert", "def", "defmodule", "defp", "defmacro", "defstruct", "true", "false", "nil"
     ],
-    lists:member(Name, Reserved) andalso fail({reserved_word, Kind, Name}),
+    lists:member(binary_to_list(Name), Reserved)
+        andalso fail({reserved_word, Kind, Name}),
     ok.
 
 binary(Bin, _Label) when is_binary(Bin), byte_size(Bin) > 0 -> binary_to_list(Bin);
@@ -182,7 +217,14 @@ ensure_no_type_name_collisions(_ContractName, Resources, Functions) ->
 %% Conformance cases
 %% ------------------------------------------------------------------
 
-validate_cases(Doc, Model) when is_map(Doc) ->
+validate_cases(Docs, Model) when is_list(Docs) ->
+    lists:foreach(fun(Doc) -> validate_cases_header(Doc, Model) end, Docs),
+    Raw = lists:append([cases_list(Doc) || Doc <- Docs]),
+    Cases = [validate_case(C, Model) || C <- Raw],
+    unique([maps:get(id, C) || C <- Cases], duplicate_case_id),
+    Cases.
+
+validate_cases_header(Doc, Model) when is_map(Doc) ->
     case maps:get(<<"schema">>, Doc, undefined) of
         1 -> ok;
         Other -> fail({unsupported_cases_schema, Other})
@@ -191,12 +233,13 @@ validate_cases(Doc, Model) when is_map(Doc) ->
     case maps:get(<<"contract">>, Doc, undefined) of
         C when is_binary(C) -> binary_to_list(C) =:= ContractName orelse fail(cases_contract_mismatch);
         _ -> fail(cases_must_name_contract)
-    end,
+    end;
+validate_cases_header(_Doc, _) -> fail(cases_must_be_an_object).
+
+cases_list(Doc) ->
     Raw = maps:get(<<"cases">>, Doc, undefined),
     is_list(Raw) orelse fail(cases_must_be_a_list),
-    Cases = [validate_case(C, Model) || C <- Raw],
-    unique([maps:get(id, C) || C <- Cases], duplicate_case_id),
-    Cases.
+    Raw.
 
 validate_case(C, Model) when is_map(C) ->
     Id = name(maps:get(<<"id">>, C, undefined), case_id),
@@ -348,13 +391,14 @@ value_matches_strict(_, _) -> false.
 %% File generation
 %% ------------------------------------------------------------------
 
-generate_files(Model, Cases, Backend, ContractHash, CasesHash) ->
+generate_files(Model, Cases, Backend, ContractHash, {CasesHash, CasesHashes}) ->
     ContractName = maps:get(name, Model),
     Public = ContractName ++ "_" ++ Backend,
     Raw = Public ++ "_nif",
     ElixirModule = pascal(Public),
     Context = #{model => Model, cases => Cases, backend => Backend, public => Public,
                 raw => Raw, elixir_module => ElixirModule, contract_hash => ContractHash,
+                cases_hashes => CasesHashes,
                 env_var => string:uppercase(Public) ++ "_PATH"},
     RawErl = raw_erlang(Context),
     NativeFiles = case Backend of
@@ -391,6 +435,7 @@ manifest_json(Context, ContractHash, CasesHash, Paths) ->
         {<<"version">>, list_to_binary(maps:get(version, Model))},
         {<<"contract_sha256">>, list_to_binary(ContractHash)},
         {<<"cases_sha256">>, list_to_binary(CasesHash)},
+        {<<"cases_sha256s">>, [list_to_binary(H) || H <- maps:get(cases_hashes, Context)]},
         {<<"backend">>, list_to_binary(maps:get(backend, Context))},
         {<<"raw_module">>, list_to_binary(maps:get(raw, Context))},
         {<<"public">>, #{
@@ -1005,6 +1050,14 @@ tests_gleam(Ctx) ->
     Cases = maps:get(cases, Ctx),
     RawFns = lists:usort([maps:get(function, C) || C <- Cases, maps:get(via, C) =:= raw]),
     RawExternals = [gleam_raw_test_external(fn_by_name(Name, Model), Raw) || Name <- RawFns],
+    TypedRawFns = lists:usort([maps:get(function, C) ||
+                                  C <- Cases,
+                                  maps:get(via, C) =:= raw,
+                                  is_valid_raw_expectation(maps:get(expect, C)),
+                                  is_typed_raw_return(maps:get(returns,
+                                                               fn_by_name(maps:get(function, C),
+                                                                           Model)))]),
+    TypedExternals = [gleam_raw_ok_external(fn_by_name(Name, Model), Raw) || Name <- TypedRawFns],
     FnCode = [gleam_test_case(C, Model) || C <- Cases],
     Imports = lists:usort(
         ["import gleeunit/should", "import nif_interop"]
@@ -1015,8 +1068,90 @@ tests_gleam(Ctx) ->
         [[I, "\n"] || I <- Imports],
         "import ", maps:get(public, Ctx), " as nif\n\n",
         RawExternals,
+        TypedExternals,
         FnCode
     ].
+
+%% Plain binary and integer returns can be declared with their real Gleam
+%% types in a test external; result returns stay Dynamic and are decoded with
+%% the nif_interop getters.
+is_valid_raw_expectation(#{kind := raises}) -> false;
+is_valid_raw_expectation(_) -> true.
+
+is_typed_raw_return(binary) -> true;
+is_typed_raw_return(i64) -> true;
+is_typed_raw_return(_) -> false.
+
+gleam_raw_ok_external(Fn, Raw) ->
+    Name = maps:get(name, Fn),
+    Params = [gleam_typed_param(A) || A <- maps:get(args, Fn)],
+    Return = case maps:get(returns, Fn) of
+        binary -> "BitArray";
+        i64 -> "Int";
+        Other -> fail({unsupported_typed_raw_return, Name, Other})
+    end,
+    [
+        "@external(erlang, \"", Raw, "\", \"", Name, "\")\n",
+        "fn raw_ok_", Name, "(", join(", ", Params), ") -> ", Return, "\n\n"
+    ].
+
+gleam_typed_param(Arg) ->
+    Name = maps:get(name, Arg),
+    Type = case maps:get(type, Arg) of
+        i64 -> "Int";
+        binary -> "BitArray";
+        Other -> fail({unsupported_typed_raw_arg, Name, Other})
+    end,
+    ["_", Name, ": ", Type].
+
+gleam_raw_ok_call(Fn, Args, Expect) ->
+    Name = maps:get(name, Fn),
+    Return = maps:get(returns, Fn),
+    case Return of
+        {result, #{ok := OkType}} ->
+            Call = ["raw_", Name, "(", join(", ", [gleam_raw_value(A) || A <- Args]), ")"],
+            case Expect of
+                #{kind := ok, value := V} ->
+                    ["nif_interop.", gleam_result_getter(OkType), "(", Call,
+                     ") |> should.equal(", gleam_ok_literal(OkType, V), ")"];
+                _ -> fail({unsupported_raw_ok_expectation, Name})
+            end;
+        binary ->
+            Call = ["raw_ok_", Name, "(", join(", ", [gleam_typed_raw_arg(A) || A <- Args]), ")"],
+            case Expect of
+                #{kind := value, value := V} ->
+                    [Call, " |> should.equal(", gleam_value(V), ")"];
+                _ -> fail({unsupported_raw_ok_expectation, Name})
+            end;
+        i64 ->
+            Call = ["raw_ok_", Name, "(", join(", ", [gleam_typed_raw_arg(A) || A <- Args]), ")"],
+            case Expect of
+                #{kind := value, value := V} ->
+                    [Call, " |> should.equal(", gleam_value(V), ")"];
+                _ -> fail({unsupported_raw_ok_expectation, Name})
+            end;
+        unit ->
+            Call = ["raw_", Name, "(", join(", ", [gleam_raw_value(A) || A <- Args]), ")"],
+            case Expect of
+                #{kind := value, value := #{kind := atom, value := "ok"}} ->
+                    ["nif_interop.expect_ok_unit(", Call, ") |> should.equal(Nil)"];
+                _ -> fail({unsupported_raw_ok_expectation, Name})
+            end;
+        {resource, _} ->
+            fail({unsupported_raw_ok_return, Name, resource})
+    end.
+
+gleam_result_getter(i64) -> "ok_int";
+gleam_result_getter(binary) -> "ok_binary";
+gleam_result_getter(Other) -> fail({unsupported_raw_ok_type, Other}).
+
+gleam_ok_literal(i64, #{kind := integer, value := N}) -> integer_to_list(N);
+gleam_ok_literal(binary, #{kind := binary, b64 := B64}) -> ["nif_interop.b64(\"", B64, "\")"];
+gleam_ok_literal(Type, _) -> fail({unsupported_raw_ok_type, Type}).
+
+gleam_typed_raw_arg(#{kind := integer, value := N}) -> integer_to_list(N);
+gleam_typed_raw_arg(#{kind := binary, b64 := B64}) -> ["nif_interop.b64(\"", B64, "\")"];
+gleam_typed_raw_arg(Other) -> fail({unsupported_typed_raw_arg, Other}).
 
 fn_by_name(Name, Model) ->
     hd([F || F <- maps:get(functions, Model), maps:get(name, F) =:= Name]).
@@ -1029,12 +1164,23 @@ gleam_raw_test_external(Fn, Raw) ->
         "fn raw_", Name, "(", join(", ", Params), ") -> Dynamic\n\n"
     ].
 
-gleam_test_case(#{kind := call, via := raw, id := Id, function := Fn, args := Args}, _Model) ->
+gleam_test_case(#{kind := call, via := raw, id := Id, function := Fn, args := Args,
+                  expect := #{kind := raises}}, _Model) ->
     Call = ["raw_", Fn, "(", join(", ", [gleam_raw_value(A) || A <- Args]), ")"],
     [
         "pub fn ", Id, "_test() {\n",
         "  nif.ensure_loaded()\n",
         "  nif_interop.assert_badarg(fn() { ", Call, " })\n",
+        "}\n\n"
+    ];
+gleam_test_case(#{kind := call, via := raw, id := Id, function := Fn, args := Args,
+                  expect := Expect}, Model) ->
+    %% Valid payload through the raw entry point: the result must match.
+    FnModel = fn_by_name(Fn, Model),
+    [
+        "pub fn ", Id, "_test() {\n",
+        "  nif.ensure_loaded()\n",
+        "  ", gleam_raw_ok_call(FnModel, Args, Expect), "\n",
         "}\n\n"
     ];
 gleam_test_case(#{kind := call, via := wrapper, id := Id, function := Fn, args := Args, expect := Expect}, Model) ->
