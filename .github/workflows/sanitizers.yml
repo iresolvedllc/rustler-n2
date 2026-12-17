@@ -1,0 +1,282 @@
+name: Sanitizers
+
+# Dynamic memory-safety analysis for the NIF boundary, following OTP's own
+# documented NIF debugging playbook:
+# https://www.erlang.org/doc/system/debugging.html
+#
+# - ASan job:   builds OTP with the `asan` emulator type (plus the NIFs with
+#               -fsanitize=address) and runs the full conformance/ExUnit/Gleam
+#               suites plus the BEAM API fuzzer under it. Catches heap
+#               corruption, use-after-free (incl. at GC), and leaks at the
+#               moment they happen instead of as late corruption.
+# - Debug job:  runs the suites under the `debug` emulator type, which adds
+#               internal API-use assertions and a runtime lock checker
+#               (lock-order/deadlock detection) — exactly the misuse class for
+#               resource registration and mutex code.
+# - Valgrind:   finds reads of undefined data that ASan cannot detect (slower;
+#               weekly only).
+# - TSan job:   thread sanitizer on the Rust NIF — catches data races the
+#               BEAM-owned refcounting could expose across scheduler threads.
+#
+# These run on a weekly cron and on demand rather than per-PR because the OTP
+# instrumented builds are expensive; the per-PR memory-safety floor is the
+# regular test matrix plus the Miri job in main.yml.
+
+on:
+  schedule:
+    # Weekly, Sunday 02:00 UTC
+    - cron: "0 2 * * 0"
+  workflow_dispatch:
+
+env:
+  OTP_VERSION: "OTP-28.2"
+
+jobs:
+  asan:
+    name: AddressSanitizer OTP + NIF suite
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential autoconf libssl-dev libncurses-dev flex
+
+      - name: Cache instrumented OTP build
+        uses: actions/cache@v4
+        with:
+          path: otp-src
+          key: otp-${{ env.OTP_VERSION }}-asan-1
+
+      - name: Build OTP with asan emulator type
+        run: |
+          if [ ! -f otp-src/RELEASE_ROOT/bin/erl ]; then
+            mkdir -p otp-src
+            cd otp-src
+            if [ ! -f configure ]; then
+              curl -fL https://github.com/erlang/otp/releases/download/${OTP_VERSION}/otp_src_${OTP_VERSION#OTP-}.tar.gz | tar -xz --strip-components=1
+            fi
+            export ERL_TOP=$PWD
+            ./otp_build autoconf
+            ./configure --without-jit --without-odbc --without-wx --without-jinterface
+            make -j"$(nproc)"
+            make release TYPE=asan RELEASE_ROOT=$PWD/RELEASE_ROOT
+          fi
+
+      - name: Verify asan emulator
+        run: |
+          ASAN_OPTIONS="log_path=$PWD/asan.log:halt_on_error=1" \
+            otp-src/RELEASE_ROOT/bin/erl -emu_type asan -noshell -eval 'io:format("asan erl ok~n"), halt(0).'
+
+      - uses: dtolnay/rust-toolchain@nightly
+
+      - name: Build NIF crates with AddressSanitizer
+        run: |
+          export RUSTFLAGS="-Zsanitizer=address -Cdebuginfo=1"
+          cargo build -p rustler_test -p resource_dyncall -p dynamic_load -p panic_load \
+            --target-dir target-asan
+          cargo build -p walking_skeleton_rust_nif --target-dir target-asan
+
+      - name: Run rustler_tests under asan OTP
+        working-directory: rustler_tests
+        run: |
+          export ASAN_OPTIONS="log_path=$GITHUB_WORKSPACE/asan-rustler-tests.log:halt_on_error=1:detect_leaks=1"
+          export LSAN_OPTIONS="suppressions=$GITHUB_WORKSPACE/lsan.supp"
+          export PATH="$GITHUB_WORKSPACE/otp-src/RELEASE_ROOT/bin:$PATH"
+          export ERL_FLAGS="-emu_type asan"
+          mix deps.get
+          mix test
+
+      - name: Build interop Zig NIF (ReleaseSafe keeps runtime checks)
+        run: |
+          cd interop/native/walking_skeleton_zig
+          CC="clang -fsanitize=address" zig build -Doptimize=ReleaseSafe
+
+      - name: Run interop conformance under asan OTP
+        run: |
+          export ASAN_OPTIONS="log_path=$GITHUB_WORKSPACE/asan-interop.log:halt_on_error=1"
+          export PATH="$GITHUB_WORKSPACE/otp-src/RELEASE_ROOT/bin:$PATH"
+          export ERL_FLAGS="-emu_type asan"
+          ./interop/conformance/run-erlang.sh
+          ./interop/conformance/run-elixir.sh
+          ./interop/conformance/run-load-validation.sh
+          ./interop/conformance/run-scheduler-validation.sh
+          ./interop/conformance/run-zig-surface.sh
+
+      - name: BEAM API fuzzer under asan
+        run: |
+          export ASAN_OPTIONS="log_path=$GITHUB_WORKSPACE/asan-fuzz.log:halt_on_error=1"
+          export PATH="$GITHUB_WORKSPACE/otp-src/RELEASE_ROOT/bin:$PATH"
+          escript interop/conformance/api_fuzz.escript 20000 20261216 \
+            target-asan/debug/libwalking_skeleton_rust_nif:rust \
+            interop/native/walking_skeleton_zig/zig-out/lib/libwalking_skeleton_zig_nif:zig
+
+      - name: Upload ASan logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: asan-logs
+          path: |
+            asan*.log
+            lsan.supp
+
+  debug-emulator:
+    name: OTP debug emulator (API assertions + lock checker)
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential autoconf libssl-dev libncurses-dev flex
+
+      - name: Cache instrumented OTP build
+        uses: actions/cache@v4
+        with:
+          path: otp-src
+          key: otp-${{ env.OTP_VERSION }}-debug-1
+
+      - name: Build OTP with debug emulator type
+        run: |
+          if [ ! -f otp-src/RELEASE_ROOT/bin/erl ]; then
+            mkdir -p otp-src
+            cd otp-src
+            if [ ! -f configure ]; then
+              curl -fL https://github.com/erlang/otp/releases/download/${OTP_VERSION}/otp_src_${OTP_VERSION#OTP-}.tar.gz | tar -xz --strip-components=1
+            fi
+            export ERL_TOP=$PWD
+            ./otp_build autoconf
+            ./configure --without-jit --without-odbc --without-wx --without-jinterface
+            make -j"$(nproc)"
+            make release TYPE=debug RELEASE_ROOT=$PWD/RELEASE_ROOT
+          fi
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Build NIF crates
+        run: cargo build -p rustler_test -p resource_dyncall -p dynamic_load -p panic_load -p walking_skeleton_rust_nif
+
+      - name: Run rustler_tests under debug emulator
+        working-directory: rustler_tests
+        run: |
+          export PATH="$GITHUB_WORKSPACE/otp-src/RELEASE_ROOT/bin:$PATH"
+          export ERL_FLAGS="-emu_type debug"
+          mix deps.get
+          mix test
+
+      - name: Run interop conformance under debug emulator
+        run: |
+          export PATH="$GITHUB_WORKSPACE/otp-src/RELEASE_ROOT/bin:$PATH"
+          export ERL_FLAGS="-emu_type debug"
+          ./interop/conformance/run-erlang.sh
+          ./interop/conformance/run-load-validation.sh
+          ./interop/conformance/run-scheduler-validation.sh
+
+  valgrind:
+    name: Valgrind (undefined-value reads)
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Install build dependencies and valgrind
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential autoconf libssl-dev libncurses-dev flex valgrind
+
+      - name: Cache valgrind-adapted OTP build
+        uses: actions/cache@v4
+        with:
+          path: otp-src
+          key: otp-${{ env.OTP_VERSION }}-valgrind-1
+
+      - name: Build OTP with valgrind emulator type
+        run: |
+          if [ ! -f otp-src/RELEASE_ROOT/bin/erl ]; then
+            mkdir -p otp-src
+            cd otp-src
+            if [ ! -f configure ]; then
+              curl -fL https://github.com/erlang/otp/releases/download/${OTP_VERSION}/otp_src_${OTP_VERSION#OTP-}.tar.gz | tar -xz --strip-components=1
+            fi
+            export ERL_TOP=$PWD
+            ./otp_build autoconf
+            ./configure --without-jit --without-odbc --without-wx --without-jinterface
+            make -j"$(nproc)"
+            make release TYPE=valgrind RELEASE_ROOT=$PWD/RELEASE_ROOT
+          fi
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Build NIF crates
+        run: cargo build -p rustler_test -p resource_dyncall -p dynamic_load -p panic_load
+
+      - name: Run resource-focused tests under valgrind
+        working-directory: rustler_tests
+        run: |
+          export PATH="$GITHUB_WORKSPACE/otp-src/RELEASE_ROOT/bin:$PATH"
+          export VALGRIND_LOG_DIR=$GITHUB_WORKSPACE/valgrind-logs
+          mkdir -p "$VALGRIND_LOG_DIR"
+          # The valgrind emulator type already adapts the beam for valgrind;
+          # run only the resource/GC-heavy modules to keep runtime bounded.
+          mix deps.get
+          mix test test/resource_test.exs test/panic_callback_test.exs
+
+      - name: Upload valgrind logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: valgrind-logs
+          path: valgrind-logs/
+
+  tsan:
+    name: ThreadSanitizer (Rust NIF)
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential autoconf libssl-dev libncurses-dev flex
+
+      - name: Cache TSan-compatible OTP build
+        uses: actions/cache@v4
+        with:
+          path: otp-src
+          key: otp-${{ env.OTP_VERSION }}-tsan-1
+
+      - name: Build OTP without JIT (TSan incompatible with JIT)
+        run: |
+          if [ ! -f otp-src/RELEASE_ROOT/bin/erl ]; then
+            mkdir -p otp-src
+            cd otp-src
+            if [ ! -f configure ]; then
+              curl -fL https://github.com/erlang/otp/releases/download/${OTP_VERSION}/otp_src_${OTP_VERSION#OTP-}.tar.gz | tar -xz --strip-components=1
+            fi
+            export ERL_TOP=$PWD
+            ./otp_build autoconf
+            CC="clang" CXX="clang++" ./configure --without-jit --without-odbc --without-wx --without-jinterface
+            make -j"$(nproc)"
+            make release RELEASE_ROOT=$PWD/RELEASE_ROOT
+          fi
+
+      - uses: dtolnay/rust-toolchain@nightly
+
+      - name: Build NIF crates with ThreadSanitizer
+        run: |
+          export RUSTFLAGS="-Zsanitizer=thread -Cdebuginfo=1"
+          cargo build -p rustler_test -p resource_dyncall \
+            --target-dir target-tsan
+
+      - name: Run concurrency-focused tests under TSan
+        working-directory: rustler_tests
+        run: |
+          export TSAN_OPTIONS="halt_on_error=1"
+          export PATH="$GITHUB_WORKSPACE/otp-src/RELEASE_ROOT/bin:$PATH"
+          mix deps.get
+          mix test test/thread_test.exs test/resource_test.exs test/dirty_test.exs

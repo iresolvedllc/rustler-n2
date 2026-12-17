@@ -25,7 +25,9 @@ defmodule Rustler.Mixfile do
   defp deps do
     [
       {:ex_doc, ">= 0.0.0", only: :dev, runtime: false},
-      {:credo, "~> 1.0", only: :dev, runtime: false}
+      {:credo, "~> 1.0", only: :dev, runtime: false},
+      # Mutation testing for the Mix compiler logic (see justfile: mutate-mix)
+      {:muex, "~> 0.8", only: [:dev, :test], runtime: false}
     ]
   end
 

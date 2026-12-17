@@ -63,3 +63,13 @@ jobs:
 
       - name: Scheduler validation
         run: ./interop/conformance/run-scheduler-validation.sh
+
+      - name: Zig runtime surface tests (BEAM-driven)
+        run: |
+          cd interop/native/zig_nif_probe
+          zig build -Doptimize=${{ matrix.zig_mode }}
+          cd ../../..
+          ./interop/conformance/run-zig-surface.sh
+
+      - name: nifgen behavioral tests (contract validation + determinism)
+        run: escript interop/tools/nifgen_test.escript

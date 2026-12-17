@@ -1,0 +1,45 @@
+name: Benchmarks
+
+# Performance regression tracking for the term-marshalling hot paths.
+# Runs the Benchee suites in rustler_benchmarks on a weekly cron and on
+# demand; results are uploaded as artifacts so runs can be compared manually
+# (a baseline upload step is intentionally absent until a persistent storage
+# location is chosen).
+
+on:
+  schedule:
+    # Weekly, Sunday 04:00 UTC (after the sanitizer run)
+    - cron: "0 4 * * 0"
+  workflow_dispatch:
+
+jobs:
+  bench:
+    name: Benchee
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Install Erlang/Elixir
+        uses: erlef/setup-beam@v1
+        with:
+          otp-version: "29"
+          elixir-version: "1.20"
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Build and run benchmarks (Release NIFs)
+        working-directory: rustler_benchmarks
+        run: |
+          mix deps.get
+          MIX_ENV=prod mix compile
+          mix run -e Benchmark.NifStruct.run
+          mix run -e Benchmark.NifRecord.run
+
+      - name: Upload benchmark results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: benchmark-results
+          path: rustler_benchmarks/**/*.benchee
+          if-no-files-found: warn

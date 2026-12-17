@@ -1,0 +1,8 @@
+# LeakSanitizer suppressions for the OTP asan emulator.
+# Modeled on the suppressions shipped in the OTP source tree
+# (erts/emulator/asan/suppress): they whitelist only OTP-internal
+# initialization allocations, never NIF allocations.
+leak:erl_init
+leak:erts_alloc
+leak:erl_ddll
+leak:erts_start_sched

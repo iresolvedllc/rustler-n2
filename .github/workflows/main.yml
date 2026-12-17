@@ -111,7 +111,6 @@ jobs:
         with:
           otp-version: ${{matrix.pair.erlang}}
           elixir-version: ${{matrix.pair.elixir}}
-          version-type: ${{ matrix.pair.strict && 'strict' || 'loose' }}
 
       - name: Install Rust ${{matrix.rust}} toolchain
         uses: dtolnay/rust-toolchain@master
@@ -160,3 +159,195 @@ jobs:
             echo "::error::Generated files are out of date. Please run 'just regenerate' and commit the changes."
             exit 1
           fi
+
+  features:
+    name: Feature matrix ${{matrix.features}}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        features:
+          - "nif_version_2_14"
+          - "nif_version_2_15"
+          - "nif_version_2_16"
+          - "nif_version_2_17"
+          - "nif_version_2_18"
+          - "big_integer"
+          - "serde"
+          - "allocator"
+          - "big_integer,serde,allocator"
+    steps:
+      - uses: actions/checkout@v6
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: ${{ env.RUST_CACHE_KEY }}
+          save-if: false
+
+      # NIF-version features gate generated bindings and ABI behavior
+      # (atom utf8 handling, resource dyncall, ErlNifTermType fast path), so
+      # each must be tested, not just clippy-checked.
+      - run: cargo test -p rustler -p rustler_codegen --features "${{matrix.features}}"
+
+  msrv:
+    name: MSRV 1.91
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.91.0"
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: ${{ env.RUST_CACHE_KEY }}-msrv
+          save-if: false
+
+      - run: cargo check --workspace --all-features
+
+  miri:
+    name: Miri (undefined behavior, pure-Rust parts)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+
+      # Miri cannot execute the FFI boundary (it cannot run foreign code), so
+      # this covers the Rust-internal parts: unit tests that need no BEAM env.
+      # The NIF boundary itself is covered by the sanitizer workflow.
+      - uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: miri
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: ${{ env.RUST_CACHE_KEY }}-miri
+          save-if: false
+
+      - name: Run Miri on pure-Rust unit tests
+        run: |
+          cargo +nightly miri test -p rustler --lib --features big_integer
+          cargo +nightly miri test -p rustler_codegen --lib
+          cargo +nightly miri test -p rustler_codegen --test test
+
+  kani:
+    name: Kani (bounded model checking)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Install Kani
+        run: |
+          cargo install --locked kani-verifier
+          cargo kani setup
+
+      - name: Verify ETF codec harnesses
+        run: cargo kani -p rustler --features big_integer
+
+  coverage:
+    name: Coverage
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: llvm-tools-preview
+
+      - name: Install Erlang/Elixir
+        uses: erlef/setup-beam@v1
+        with:
+          otp-version: "29"
+          elixir-version: "1.20"
+
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-llvm-cov
+
+      - name: Rust coverage (unit tests)
+        run: cargo llvm-cov --workspace --all-features --lcov --output-path lcov.info
+
+      - name: Elixir coverage (ExUnit drives the NIF boundary)
+        working-directory: rustler_tests
+        run: |
+          mix deps.get
+          mix coveralls.json --export-coveralls-output coverage/lcov
+
+      - name: Upload coverage artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: coverage
+          path: |
+            lcov.info
+            rustler_tests/cover/
+
+  mutation:
+    name: Mutation testing (changed lines)
+    runs-on: ubuntu-latest
+    if: github.event_name == 'pull_request'
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: ${{ env.RUST_CACHE_KEY }}
+          save-if: false
+
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-mutants
+
+      # Only mutants in changed lines are tested on PRs (full runs are
+      # scheduled); a surviving mutant in changed code fails the check.
+      - name: Test mutants in the PR diff
+        run: |
+          cargo mutants --in-diff <(git diff origin/${{ github.base_ref }}...HEAD) \
+            --timeout 120 --no-shuffle
+        shell: bash
+
+      - name: Upload mutation artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: mutants-out
+          path: mutants.out/
+
+  mutation-full:
+    name: Mutation testing (full scheduled sweep)
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    if: github.event_name == 'schedule'
+    steps:
+      - uses: actions/checkout@v6
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: ${{ env.RUST_CACHE_KEY }}-mutants
+          save-if: false
+
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-mutants
+
+      - name: Full mutation sweep (rustler + rustler_codegen)
+        run: |
+          cargo mutants -p rustler -p rustler_codegen \
+            --features rustler/big_integer \
+            --timeout 120 --no-shuffle
+
+      - name: Upload mutation artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: mutants-out-full
+          path: mutants.out/

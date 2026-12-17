@@ -1,0 +1,89 @@
+name: Fuzzing
+
+# Continuous coverage-guided and BEAM-side fuzzing.
+#
+# - cargo-fuzz (libFuzzer): the pure byte-level ETF codec paths (big integer
+#   encode/decode). The fuzzer cannot drive the FFI boundary directly; the
+#   boundary is fuzzed from the BEAM side by the API fuzzer in the sanitizers
+#   workflow and by the generated random conformance corpus.
+# - BEAM API fuzzer: hammers every NIF entry point of both backends with
+#   seeded-random garbage, asserting VM survival (run here against the normal
+#   OTP for reachability; the sanitizers workflow runs it under ASan).
+# - nifgen validation fuzz: feeds generated malformed contract/case corpora to
+#   the contract validator and requires clean rejection.
+
+on:
+  schedule:
+    # Nightly at 03:00 UTC
+    - cron: "0 3 * * *"
+  workflow_dispatch:
+
+jobs:
+  cargo-fuzz:
+    name: libFuzzer — ETF codec
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v6
+
+      - uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: llvm-tools-preview
+
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-fuzz
+
+      - name: Smoke fuzz big-integer ETF codec (3 min)
+        run: |
+          cd fuzz
+          cargo fuzz run big_integer_etf -- -max_len=64 -max_total_time=180
+
+      # Any crash found by the fuzzer becomes a permanent regression case:
+      # reproduce with the printed input and add it to the corpus fixtures or
+      # the unit tests in rustler/src/types/big_int.rs.
+
+  beam-api-fuzz:
+    name: BEAM API fuzzer
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Install Erlang/Elixir
+        uses: erlef/setup-beam@v1
+        with:
+          otp-version: "29"
+          elixir-version: "1.18"
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Build NIFs
+        run: cargo build -p walking_skeleton_rust_nif
+
+      - name: Build Zig NIF
+        run: |
+          cd interop/native/walking_skeleton_zig
+          zig build -Doptimize=ReleaseSafe
+
+      - name: Fuzz both backends (survival invariant)
+        run: |
+          escript interop/conformance/api_fuzz.escript 50000 20261216 \
+            target/debug/libwalking_skeleton_rust_nif:rust \
+            interop/native/walking_skeleton_zig/zig-out/lib/libwalking_skeleton_zig_nif:zig
+
+  nifgen-validation-fuzz:
+    name: Contract validator fuzz
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Install Erlang
+        uses: erlef/setup-beam@v1
+        with:
+          otp-version: "29"
+          elixir-version: "none"
+
+      - name: Run nifgen behavioral tests incl. malformed input corpus
+        run: escript interop/tools/nifgen_test.escript
