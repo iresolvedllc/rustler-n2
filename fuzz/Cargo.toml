@@ -1,0 +1,25 @@
+[workspace]
+members = []
+
+[package]
+name = "rustler-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2021"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+rustler = { path = "../rustler", features = ["big_integer"] }
+
+# Prevent this crate and its targets from being picked up by the parent
+# workspace's feature resolution.
+
+[[bin]]
+name = "big_integer_etf"
+path = "fuzz_targets/big_integer_etf.rs"
+test = false
+doc = false
+bench = false
