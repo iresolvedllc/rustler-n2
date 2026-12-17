@@ -6,6 +6,8 @@ if RustlerTest.Helper.has_nif_version("2.16") do
 
     def new(_), do: err()
 
+    def new_panic(_), do: err()
+
     defp err(), do: :erlang.nif_error(:nif_not_loaded)
   end
 end

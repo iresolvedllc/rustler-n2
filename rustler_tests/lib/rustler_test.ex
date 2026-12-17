@@ -85,6 +85,11 @@ defmodule RustlerTest do
   def monitor_resource_down_called(_), do: err()
   def monitor_resource_demonitor(_), do: err()
 
+  def panicking_destructor_make(), do: err()
+  def panicking_down_make(), do: err()
+  def panicking_down_monitor(_, _), do: err()
+  def panicking_health_check(), do: err()
+
   def resource_make_with_binaries(), do: err()
   def resource_make_binaries(_), do: err()
 
@@ -181,6 +186,8 @@ defmodule RustlerTest do
 
   if Helper.has_nif_version("2.16") do
     def perform_dyncall(_res, _a, _b, _c), do: err()
+
+    def perform_panic_dyncall(_res, _a, _b, _c), do: err()
   end
 
   if Helper.has_nif_version("2.18") do

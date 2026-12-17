@@ -29,4 +29,24 @@ fn new(pid: LocalPid) -> ResourceArc<ResourceWithDyncall> {
     ResourceWithDyncall { pid }.into()
 }
 
+struct ResourceWithPanicDyncall {
+    pid: LocalPid,
+}
+
+#[rustler::resource_impl(name = "resource_with_panic_dyncall")]
+impl Resource for ResourceWithPanicDyncall {
+    unsafe fn dyncall<'a>(&'a self, _env: Env<'a>, call_data: *mut rustler::sys::c_void) {
+        let p = &mut *(call_data as *mut Params);
+        // Panic inside the dyncall callback. The registration layer catches
+        // this; `sent_to` must stay None and the VM must survive.
+        let _ = p;
+        panic!("panicking dyncall callback test");
+    }
+}
+
+#[rustler::nif]
+fn new_panic(pid: LocalPid) -> ResourceArc<ResourceWithPanicDyncall> {
+    ResourceWithPanicDyncall { pid }.into()
+}
+
 rustler::init!("Elixir.ResourceDyncall");

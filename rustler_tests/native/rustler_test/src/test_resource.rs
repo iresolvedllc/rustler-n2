@@ -44,8 +44,70 @@ pub struct WithBinaries {
 
 impl Resource for WithBinaries {}
 
+/// Resources whose callbacks panic. The BEAM must survive all of these: the
+/// registration layer wraps destructor/down/dyncall in catch_unwind.
+pub struct PanickingDestructorResource;
+
+#[rustler::resource_impl(register = false)]
+impl Resource for PanickingDestructorResource {
+    fn destructor(self, _env: Env<'_>) {
+        panic!("panicking destructor test");
+    }
+}
+
+pub struct PanickingDownResource {
+    inner: Mutex<Option<Monitor>>,
+}
+
+#[rustler::resource_impl(register = false)]
+impl Resource for PanickingDownResource {
+    fn down<'a>(&'a self, _env: Env<'a>, _pid: LocalPid, _mon: Monitor) {
+        panic!("panicking down callback test");
+    }
+}
+
+#[rustler::nif]
+pub fn panicking_destructor_make() -> ResourceArc<PanickingDestructorResource> {
+    PanickingDestructorResource.into()
+}
+
+#[rustler::nif]
+pub fn panicking_down_make() -> ResourceArc<PanickingDownResource> {
+    PanickingDownResource {
+        inner: Mutex::new(None),
+    }
+    .into()
+}
+
+#[rustler::nif]
+pub fn panicking_down_monitor(
+    env: Env,
+    resource: ResourceArc<PanickingDownResource>,
+    pid: LocalPid,
+) -> &'static str {
+    let mut inner = resource.inner.lock().unwrap();
+    *inner = env.monitor(&resource, &pid);
+    assert!(inner.is_some());
+    "ok"
+}
+
+/// A plain resource used to prove the VM is still healthy after a callback
+/// panicked (set/get round-trip).
+#[rustler::nif]
+pub fn panicking_health_check() -> i32 {
+    let resource = ResourceArc::new(TestResource {
+        test_field: RwLock::new(41),
+    });
+    *resource.test_field.write().unwrap() = 42;
+    let value = *resource.test_field.read().unwrap();
+    value
+}
+
 pub fn on_load(env: Env) -> bool {
-    env.register::<WithBinaries>().is_ok() && env.register::<ImmutableResource>().is_ok()
+    env.register::<WithBinaries>().is_ok()
+        && env.register::<ImmutableResource>().is_ok()
+        && env.register::<PanickingDestructorResource>().is_ok()
+        && env.register::<PanickingDownResource>().is_ok()
 }
 
 #[rustler::nif]
