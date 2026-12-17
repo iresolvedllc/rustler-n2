@@ -43,10 +43,10 @@ jobs:
 
   build:
     name: Build ${{matrix.os}} ${{matrix.toolchain}}
-    runs-on: ${{matrix.os}}-latest
+    runs-on: ${{matrix.os}}
     strategy:
       matrix:
-        os: [ubuntu, windows, macos]
+        os: [ubuntu-latest, windows-latest, macos-15-intel]
         toolchain: [stable, nightly]
     steps:
       - uses: actions/checkout@v6
@@ -64,10 +64,10 @@ jobs:
 
   clippy:
     name: Clippy ${{matrix.os}}
-    runs-on: ${{matrix.os}}-latest
+    runs-on: ${{matrix.os}}
     strategy:
       matrix:
-        os: [ubuntu, windows, macos]
+        os: [ubuntu-latest, windows-latest, macos-15-intel]
     steps:
       - uses: actions/checkout@v6
 
@@ -97,7 +97,7 @@ jobs:
           - stable
           - nightly
         os:
-          - macos-latest
+          - macos-15-intel
           - windows-2022
           - ubuntu-latest
     runs-on: ${{matrix.os}}

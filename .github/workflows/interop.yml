@@ -22,20 +22,18 @@ jobs:
     steps:
       - uses: actions/checkout@v6
 
-      - uses: erlef/setup-beam@v1
+      - name: Install Erlang/Elixir/Gleam
+        uses: erlef/setup-beam@v1
         with:
           otp-version: ${{ matrix.otp }}
           elixir-version: ${{ matrix.elixir }}
+          gleam-version: "1.19.2"
 
       - uses: dtolnay/rust-toolchain@stable
 
       - uses: mlugg/setup-zig@v2
         with:
           version: 0.17.1
-
-      - uses: gleam-lang/setup-gleam@v1
-        with:
-          version: 1.19.2
 
       - uses: extractions/setup-just@v2
 
