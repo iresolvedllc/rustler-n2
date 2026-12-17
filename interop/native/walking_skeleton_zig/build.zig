@@ -70,6 +70,18 @@ pub fn build(b: *std.Build) void {
         }),
     });
     const run_logic_tests = b.addRunArtifact(logic_tests);
+
+    // Unit tests of the runtime module itself (pure Zig, no BEAM needed).
+    const runtime_test_module = b.createModule(.{
+        .root_source_file = b.path("../zig_nif/src/root.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    runtime_test_module.addImport("beam", translate.createModule());
+    const runtime_tests = b.addTest(.{ .root_module = runtime_test_module });
+    const run_runtime_tests = b.addRunArtifact(runtime_tests);
+
     const test_step = b.step("test", "Run Zig unit tests");
     test_step.dependOn(&run_logic_tests.step);
+    test_step.dependOn(&run_runtime_tests.step);
 }

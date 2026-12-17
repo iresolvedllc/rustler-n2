@@ -19,6 +19,7 @@
 //! for input validation.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const beam = @import("beam");
 
 pub const Term = beam.ERL_NIF_TERM;
@@ -46,6 +47,10 @@ pub const Env = struct {
 
     pub fn tuple2(self: Env, first: Term, second: Term) Term {
         return beam.enif_make_tuple2(self.raw, first, second);
+    }
+
+    pub fn tuple3(self: Env, first: Term, second: Term, third: Term) Term {
+        return beam.enif_make_tuple3(self.raw, first, second, third);
     }
 };
 
@@ -97,14 +102,7 @@ pub fn mapBinaryEquals(
     comptime key: [:0]const u8,
     expected: []const u8,
 ) bool {
-    const key_term = env.atom(key);
-    var value: Term = undefined;
-    if (beam.enif_get_map_value(env.raw, map, key_term, &value) == 0) return false;
-    var binary: beam.ErlNifBinary = .{};
-    if (beam.enif_inspect_binary(env.raw, value, &binary) == 0) return false;
-    if (binary.size != expected.len) return false;
-    if (binary.size == 0) return true;
-    return std.mem.eql(u8, binary.data[0..binary.size], expected);
+    return mapBinaryEqualsKey(env, map, env.atom(key), expected);
 }
 
 /// Compare an integer field in a map with an expected value.
@@ -114,9 +112,26 @@ pub fn mapIntEquals(
     comptime key: [:0]const u8,
     expected: i64,
 ) bool {
-    const key_term = env.atom(key);
+    return mapIntEqualsKey(env, map, env.atom(key), expected);
+}
+
+/// Runtime-key variant of `mapBinaryEquals`. The key may be any term (atom,
+/// binary, integer, ...), so test surfaces can compare maps whose keys are not
+/// known at compile time. The comptime version above remains the manifest path.
+pub fn mapBinaryEqualsKey(env: Env, map: Term, key: Term, expected: []const u8) bool {
     var value: Term = undefined;
-    if (beam.enif_get_map_value(env.raw, map, key_term, &value) == 0) return false;
+    if (beam.enif_get_map_value(env.raw, map, key, &value) == 0) return false;
+    var binary: beam.ErlNifBinary = .{};
+    if (beam.enif_inspect_binary(env.raw, value, &binary) == 0) return false;
+    if (binary.size != expected.len) return false;
+    if (binary.size == 0) return true;
+    return std.mem.eql(u8, binary.data[0..binary.size], expected);
+}
+
+/// Runtime-key variant of `mapIntEquals`.
+pub fn mapIntEqualsKey(env: Env, map: Term, key: Term, expected: i64) bool {
+    var value: Term = undefined;
+    if (beam.enif_get_map_value(env.raw, map, key, &value) == 0) return false;
     var actual: i64 = undefined;
     if (beam.enif_get_int64(env.raw, value, &actual) == 0) return false;
     return actual == expected;
@@ -332,3 +347,242 @@ pub fn nifInit(
     return &Storage.entry;
 }
 
+// ============================================================================
+// Test-only link support
+// ============================================================================
+
+// Unit tests of this module link as an executable, which materializes wrapped
+// handler code whose bodies reference BEAM C API symbols. In a NIF cdylib the
+// VM supplies those symbols, so this module only exports no-op definitions
+// while running under `zig test`. The stubs are never meaningfully called by
+// the tests: every BEAM-observed behaviour is covered by the `zig_nif_probe`
+// conformance library instead.
+comptime {
+    if (builtin.is_test) {
+        @export(&testStubEnifMakeAtom, .{ .name = "enif_make_atom" });
+        @export(&testStubEnifMakeLong, .{ .name = "enif_make_long" });
+        @export(&testStubEnifGetLong, .{ .name = "enif_get_long" });
+        @export(&testStubEnifInspectBinary, .{ .name = "enif_inspect_binary" });
+        @export(&testStubEnifAllocBinary, .{ .name = "enif_alloc_binary" });
+        @export(&testStubEnifMakeBinary, .{ .name = "enif_make_binary" });
+        @export(&testStubEnifMakeBadarg, .{ .name = "enif_make_badarg" });
+        @export(&testStubEnifRaiseException, .{ .name = "enif_raise_exception" });
+        @export(&testStubEnifIsMap, .{ .name = "enif_is_map" });
+        @export(&testStubEnifGetMapValue, .{ .name = "enif_get_map_value" });
+        @export(&testStubEnifMutexCreate, .{ .name = "enif_mutex_create" });
+        @export(&testStubEnifMutexDestroy, .{ .name = "enif_mutex_destroy" });
+        @export(&testStubEnifMutexLock, .{ .name = "enif_mutex_lock" });
+        @export(&testStubEnifMutexUnlock, .{ .name = "enif_mutex_unlock" });
+        @export(&testStubEnifInitResourceType, .{ .name = "enif_init_resource_type" });
+        @export(&testStubEnifAllocResource, .{ .name = "enif_alloc_resource" });
+        @export(&testStubEnifMakeResource, .{ .name = "enif_make_resource" });
+        @export(&testStubEnifReleaseResource, .{ .name = "enif_release_resource" });
+        @export(&testStubEnifGetResource, .{ .name = "enif_get_resource" });
+    }
+}
+
+fn testStubEnifMakeAtom(env: ?*beam.ErlNifEnv, name: [*c]const u8) callconv(.c) Term {
+    _ = env;
+    _ = name;
+    return 0;
+}
+
+fn testStubEnifMakeLong(env: ?*beam.ErlNifEnv, value: c_long) callconv(.c) Term {
+    _ = env;
+    _ = value;
+    return 0;
+}
+
+fn testStubEnifGetLong(env: ?*beam.ErlNifEnv, term: Term, ip: [*c]c_long) callconv(.c) c_int {
+    _ = env;
+    _ = term;
+    _ = ip;
+    return 0;
+}
+
+fn testStubEnifInspectBinary(env: ?*beam.ErlNifEnv, bin_term: Term, bin: [*c]beam.ErlNifBinary) callconv(.c) c_int {
+    _ = env;
+    _ = bin_term;
+    _ = bin;
+    return 0;
+}
+
+fn testStubEnifAllocBinary(size: usize, bin: [*c]beam.ErlNifBinary) callconv(.c) c_int {
+    _ = size;
+    _ = bin;
+    return 0;
+}
+
+fn testStubEnifMakeBinary(env: ?*beam.ErlNifEnv, bin: [*c]beam.ErlNifBinary) callconv(.c) Term {
+    _ = env;
+    _ = bin;
+    return 0;
+}
+
+fn testStubEnifMakeBadarg(env: ?*beam.ErlNifEnv) callconv(.c) Term {
+    _ = env;
+    return 0;
+}
+
+fn testStubEnifRaiseException(env: ?*beam.ErlNifEnv, reason: Term) callconv(.c) Term {
+    _ = env;
+    _ = reason;
+    return 0;
+}
+
+fn testStubEnifIsMap(env: ?*beam.ErlNifEnv, term: Term) callconv(.c) c_int {
+    _ = env;
+    _ = term;
+    return 0;
+}
+
+fn testStubEnifGetMapValue(env: ?*beam.ErlNifEnv, map: Term, key: Term, value: [*c]Term) callconv(.c) c_int {
+    _ = env;
+    _ = map;
+    _ = key;
+    _ = value;
+    return 0;
+}
+
+fn testStubEnifMutexCreate(name: [*c]u8) callconv(.c) ?*beam.ErlNifMutex {
+    _ = name;
+    return null;
+}
+
+fn testStubEnifMutexDestroy(mtx: ?*beam.ErlNifMutex) callconv(.c) void {
+    _ = mtx;
+}
+
+fn testStubEnifMutexLock(mtx: ?*beam.ErlNifMutex) callconv(.c) void {
+    _ = mtx;
+}
+
+fn testStubEnifMutexUnlock(mtx: ?*beam.ErlNifMutex) callconv(.c) void {
+    _ = mtx;
+}
+
+fn testStubEnifInitResourceType(
+    env: ?*beam.ErlNifEnv,
+    name_str: [*c]const u8,
+    init: [*c]const beam.ErlNifResourceTypeInit,
+    flags: beam.ErlNifResourceFlags,
+    tried: [*c]beam.ErlNifResourceFlags,
+) callconv(.c) ?*beam.ErlNifResourceType {
+    _ = env;
+    _ = name_str;
+    _ = init;
+    _ = flags;
+    _ = tried;
+    return null;
+}
+
+fn testStubEnifAllocResource(resource_type: ?*beam.ErlNifResourceType, size: usize) callconv(.c) ?*anyopaque {
+    _ = resource_type;
+    _ = size;
+    return null;
+}
+
+fn testStubEnifMakeResource(env: ?*beam.ErlNifEnv, obj: ?*anyopaque) callconv(.c) Term {
+    _ = env;
+    _ = obj;
+    return 0;
+}
+
+fn testStubEnifReleaseResource(obj: ?*anyopaque) callconv(.c) void {
+    _ = obj;
+}
+
+fn testStubEnifGetResource(env: ?*beam.ErlNifEnv, term: Term, resource_type: ?*beam.ErlNifResourceType, objp: [*c]?*anyopaque) callconv(.c) c_int {
+    _ = env;
+    _ = term;
+    _ = resource_type;
+    _ = objp;
+    return 0;
+}
+
+// ============================================================================
+// Unit tests (pure Zig, no BEAM required)
+// ============================================================================
+
+const testing = std.testing;
+
+fn testEchoHandler(env: Env, args: []const Term) CallError!Term {
+    _ = env;
+    return args[0];
+}
+
+fn testAtomHandler(env: Env, args: []const Term) CallError!Term {
+    _ = args;
+    return env.atom("ok");
+}
+
+/// Exhaustive switch over `CallError`: adding a variant without updating the
+/// mapping used by `applyCallError` fails to compile because there is no else
+/// prong.
+fn callErrorHandled(err: CallError) bool {
+    return switch (err) {
+        error.BadArg, error.OutOfMemory => true,
+    };
+}
+
+/// Exhaustive switch over `LoadError`: adding a variant forces review of the
+/// load-failure path in `nifInit` (and of resource registration).
+fn loadErrorHandled(err: LoadError) bool {
+    return switch (err) {
+        error.ManifestMismatch, error.ResourceRegistrationFailed, error.OutOfMemory => true,
+    };
+}
+
+test "scheduleFlags maps Schedule values to the BEAM dirty flags" {
+    try testing.expectEqual(@as(c_uint, 0), scheduleFlags(.normal));
+    try testing.expectEqual(@as(c_uint, @intCast(beam.ERL_NIF_DIRTY_JOB_CPU_BOUND)), scheduleFlags(.dirty_cpu));
+    try testing.expectEqual(@as(c_uint, @intCast(beam.ERL_NIF_DIRTY_JOB_IO_BOUND)), scheduleFlags(.dirty_io));
+    try testing.expect(beam.ERL_NIF_DIRTY_JOB_CPU_BOUND != beam.ERL_NIF_DIRTY_JOB_IO_BOUND);
+}
+
+test "nif stores the declared name, arity, and schedule" {
+    const def = comptime nif("probe_two", 2, testEchoHandler, .dirty_cpu);
+    try testing.expectEqualStrings("probe_two", def.name);
+    try testing.expectEqual(@as(c_uint, 2), def.arity);
+    try testing.expectEqual(Schedule.dirty_cpu, def.schedule);
+    // NifDef.fptr is a non-optional pointer: invoking it proves it is valid.
+    var argv = [_]Term{ 7, 9 };
+    try testing.expectEqual(@as(Term, 7), def.fptr(null, 2, &argv));
+}
+
+test "buildFuncs builds an ErlNifFunc table with mapped schedule flags" {
+    const funcs = comptime buildFuncs(&.{
+        nif("probe_add", 2, testEchoHandler, .normal),
+        nif("probe_cpu", 1, testEchoHandler, .dirty_cpu),
+        nif("probe_io", 1, testAtomHandler, .dirty_io),
+    });
+    try testing.expectEqual(@as(usize, 3), funcs.len);
+    try testing.expectEqualStrings("probe_add", std.mem.span(funcs[0].name));
+    try testing.expectEqual(@as(c_uint, 2), funcs[0].arity);
+    try testing.expectEqual(@as(c_uint, 0), funcs[0].flags);
+    try testing.expectEqual(@as(c_uint, @intCast(beam.ERL_NIF_DIRTY_JOB_CPU_BOUND)), funcs[1].flags);
+    try testing.expectEqual(@as(c_uint, @intCast(beam.ERL_NIF_DIRTY_JOB_IO_BOUND)), funcs[2].flags);
+    try testing.expect(funcs[0].fptr != null);
+    try testing.expect(funcs[1].fptr != null);
+    try testing.expect(funcs[2].fptr != null);
+    try testing.expect(funcs[0].fptr.? != funcs[1].fptr.?);
+    try testing.expect(funcs[0].fptr.? != funcs[2].fptr.?);
+    try testing.expect(funcs[1].fptr.? != funcs[2].fptr.?);
+}
+
+test "wrapped handler dispatches to the caller with declared arity" {
+    const def = comptime nif("probe_one", 1, testEchoHandler, .normal);
+    var argv = [_]Term{4242};
+    try testing.expectEqual(@as(Term, 4242), def.fptr(null, 1, &argv));
+}
+
+test "CallError and LoadError variants are handled exhaustively at their switch sites" {
+    comptime {
+        for (@typeInfo(CallError).error_set.error_names.?) |name| {
+            if (!callErrorHandled(@field(CallError, name))) unreachable;
+        }
+        for (@typeInfo(LoadError).error_set.error_names.?) |name| {
+            if (!loadErrorHandled(@field(LoadError, name))) unreachable;
+        }
+    }
+}
