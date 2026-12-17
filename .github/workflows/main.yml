@@ -257,7 +257,14 @@ jobs:
           cargo install --locked kani-verifier
           cargo kani setup
 
-      - name: Verify ETF codec harnesses
+      # Harnesses verify the pure parser (`parse_big_integer_etf`): bounds
+      # checks, tags, lengths — the panic-safety property — without
+      # num-bigint's arithmetic, which bit-blasts into a SAT problem too
+      # heavy for any CI budget (an earlier design with symbolic input into
+      # `BigInt` construction exhausted 7 GB after eight minutes; the split
+      # parser verifies in seconds). The constructor has no panic path and is
+      # covered by the fuzz target's round-trip property plus unit tests.
+      - name: Verify ETF parser harnesses
         run: cargo kani -p rustler --features big_integer
 
   coverage:
