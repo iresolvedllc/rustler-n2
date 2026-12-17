@@ -55,3 +55,32 @@ pub fn assert_badarg(fun: fn() -> a) -> Nil
 
 @external(erlang, "nif_interop_gleam_ffi", "run_concurrently")
 pub fn run_concurrently(fun: fn() -> a, workers: Int) -> Nil
+
+/// Runs Workers processes executing increment at the same time as one process
+/// executing close, waits for all of them and re-raises any failure in the
+/// caller. Used by close-race tests: every increment outcome must be defined
+/// (Ok or the native closed error) and the close itself must succeed.
+@external(erlang, "nif_interop_gleam_ffi", "run_concurrently_with_closer")
+pub fn run_concurrently_with_closer(
+  increment: fn() -> a,
+  close: fn() -> b,
+  workers: Int,
+) -> Nil
+
+/// Identity escape hatch for values whose Gleam types are statically distinct
+/// but share a runtime representation, such as two generated wrappers' opaque
+/// handles. Handing one backend's resource to another backend's wrapper
+/// through it must be rejected by the native side with badarg.
+@external(erlang, "nif_interop_gleam_ffi", "coerce")
+pub fn unsafe_coerce(value: a) -> b
+
+/// Calls the named raw native function with the given arguments and expects
+/// the Erlang side to raise undef, as a call with an arity the module does not
+/// export does. Gleam cannot express a wrong-arity call, so tests go through
+/// this helper.
+@external(erlang, "nif_interop_gleam_ffi", "call_undefined")
+pub fn assert_undef(
+  module_name: String,
+  function_name: String,
+  arguments: List(Dynamic),
+) -> Nil

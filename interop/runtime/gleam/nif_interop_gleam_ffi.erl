@@ -21,7 +21,10 @@
     atom_/1,
     list_/1,
     assert_badarg/1,
-    run_concurrently/2
+    run_concurrently/2,
+    run_concurrently_with_closer/3,
+    coerce/1,
+    call_undefined/3
 ]).
 
 is_ok({ok, _}) -> true;
@@ -126,6 +129,61 @@ run_concurrently(Fun, Workers) when is_function(Fun, 0), is_integer(Workers), Wo
         Pids
     ),
     nil.
+
+%% Runs Workers processes executing Increment at the same time as one process
+%% executing Close, then waits for all of them. Every participant must return
+%% normally; any failure is re-raised in the caller so the test fails on the
+%% first protocol violation instead of hanging on it.
+run_concurrently_with_closer(Increment, Close, Workers)
+    when is_function(Increment, 0), is_function(Close, 0), is_integer(Workers), Workers > 0 ->
+    Parent = self(),
+    Spawn = fun(Fun) ->
+        spawn(fun() ->
+            Result = try Fun() of
+                Value -> {ok, Value}
+            catch
+                Class:Reason -> {error, {Class, Reason}}
+            end,
+            Parent ! {self(), Result}
+        end)
+    end,
+    Pids = [Spawn(Increment) || _ <- lists:seq(1, Workers)],
+    ClosePid = Spawn(Close),
+    lists:foreach(
+        fun(Pid) ->
+            receive
+                {Pid, {ok, _}} -> ok;
+                {Pid, {error, Error}} -> erlang:error({concurrent_failure, Error})
+            after 30000 ->
+                erlang:error({concurrent_timeout, Pid})
+            end
+        end,
+        [ClosePid | Pids]
+    ),
+    nil.
+
+%% Identity escape hatch for values whose Gleam types are statically distinct
+%% but share a runtime representation (for example two generated wrappers'
+%% opaque handles). Passing one backend's resource to another backend's
+%% wrapper through it must be rejected by the native side, not by Gleam.
+coerce(Value) ->
+    Value.
+
+%% Calls Module:Function with Arguments and expects the Erlang side to raise
+%% undef, which is what calling a raw native function with an arity the module
+%% does not export produces. Gleam cannot express a wrong-arity call, so tests
+%% go through this helper.
+call_undefined(Module, Function, Arguments)
+    when is_binary(Module), is_binary(Function), is_list(Arguments) ->
+    ModuleAtom = binary_to_atom(Module, utf8),
+    FunctionAtom = binary_to_atom(Function, utf8),
+    try apply(ModuleAtom, FunctionAtom, Arguments) of
+        Value -> erlang:error({expected_undef, Value})
+    catch
+        error:undef -> nil;
+        Class:Reason:Stack ->
+            erlang:error({expected_undef, {Class, Reason, Stack}})
+    end.
 
 protocol_error(Detail) ->
     erlang:error({native_protocol_violation, Detail}).
