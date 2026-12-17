@@ -8,7 +8,12 @@ in a better way and allow more Erlang-y configurations).
 
 ## Example
 
-```rust
+```ignore
+// NOTE: marked `ignore` because rustdoc does not pass indirect proc-macro
+// dependencies (`serde_derive`) to doctests, so the `#[derive(Serialize)]`
+// below cannot expand in a doctest even though serde's derive feature is
+// enabled. The example is the canonical usage shown in the serde_rustler
+// README and compiles fine inside a real NIF crate.
 use rustler::{self, Encoder, SerdeTerm};
 use serde::{Serialize, Deserialize};
 

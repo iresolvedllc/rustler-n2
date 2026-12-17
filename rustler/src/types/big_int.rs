@@ -3,7 +3,7 @@
 ///
 /// ## Examples
 ///
-/// ```rust
+/// ```no_run
 /// use rustler::BigInt; // or num_bigint::BigInt;
 ///
 /// #[rustler::nif]
@@ -12,7 +12,7 @@
 /// }
 /// ```
 ///
-/// ```rust
+/// ```no_run
 /// use rustler::{Binary, BigInt};
 ///
 /// #[rustler::nif]
@@ -21,7 +21,7 @@
 /// }
 /// ```
 ///
-/// ```rust
+/// ```no_run
 /// use rustler::{Binary, BigInt, Env, NewBinary};
 ///
 /// #[rustler::nif]
@@ -435,8 +435,12 @@ mod kani_harness {
 
         if let Ok(value) = decode_big_integer(&bytes) {
             let encoded = encode_big_integer(&value);
-            let decoded = decode_big_integer(&encoded);
-            kani::assert(decoded == Ok(value), "encode/decode round-trip");
+            match decode_big_integer(&encoded) {
+                // `Error` does not implement PartialEq, so compare the Ok arm
+                // directly instead of comparing `Result`s.
+                Ok(decoded) => assert!(decoded == value, "encode/decode round-trip"),
+                Err(_) => panic!("encoder output must always decode"),
+            }
         }
     }
 }

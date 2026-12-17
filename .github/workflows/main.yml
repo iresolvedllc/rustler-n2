@@ -85,6 +85,9 @@ jobs:
   test:
     name: OTP ${{matrix.pair.erlang}} / Elixir ${{matrix.pair.elixir}} / Rust ${{matrix.rust}} / OS ${{matrix.os}}
     strategy:
+      # The support matrix must show every platform's result, not cancel
+      # siblings on the first failure.
+      fail-fast: false
       matrix:
         pair:
           - { erlang: "29", elixir: "1.20", latest: true }
@@ -166,16 +169,25 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        features:
-          - "nif_version_2_14"
-          - "nif_version_2_15"
-          - "nif_version_2_16"
-          - "nif_version_2_17"
-          - "nif_version_2_18"
-          - "big_integer"
-          - "serde"
-          - "allocator"
-          - "big_integer,serde,allocator"
+        include:
+          # NIF-version features gate generated bindings and ABI behavior
+          # (atom utf8 handling, resource dyncall, ErlNifTermType fast path),
+          # so each must be tested, not just clippy-checked.
+          - { features: "nif_version_2_14", cmd: "test" }
+          - { features: "nif_version_2_15", cmd: "test" }
+          - { features: "nif_version_2_16", cmd: "test" }
+          - { features: "nif_version_2_17", cmd: "test" }
+          - { features: "nif_version_2_18", cmd: "test" }
+          - { features: "big_integer", cmd: "test" }
+          - { features: "serde", cmd: "test" }
+          # The `allocator` feature installs a #[global_allocator] backed by
+          # enif_alloc, which only exists inside the BEAM process: unit-test
+          # binaries cannot link it. It is compile-checked here and exercised
+          # for real by every test NIF crate (which enable it) through the
+          # ExUnit suite.
+          - { features: "allocator", cmd: "check" }
+          - { features: "big_integer,serde", cmd: "test" }
+          - { features: "big_integer,serde,allocator", cmd: "check" }
     steps:
       - uses: actions/checkout@v6
 
@@ -186,10 +198,7 @@ jobs:
           shared-key: ${{ env.RUST_CACHE_KEY }}
           save-if: false
 
-      # NIF-version features gate generated bindings and ABI behavior
-      # (atom utf8 handling, resource dyncall, ErlNifTermType fast path), so
-      # each must be tested, not just clippy-checked.
-      - run: cargo test -p rustler -p rustler_codegen --features "${{matrix.features}}"
+      - run: cargo ${{matrix.cmd}} -p rustler -p rustler_codegen --features "${{matrix.features}}"
 
   msrv:
     name: MSRV 1.91
@@ -229,8 +238,10 @@ jobs:
       - name: Run Miri on pure-Rust unit tests
         run: |
           cargo +nightly miri test -p rustler --lib --features big_integer
-          cargo +nightly miri test -p rustler_codegen --lib
-          cargo +nightly miri test -p rustler_codegen --test test
+        # Note: rustler_codegen's unit tests are proc-macro tests (executed
+        # outside Miri anyway) and its trybuild integration test spawns cargo
+        # subprocesses + filesystem syscalls that Miri's isolation does not
+        # support — both are covered by the regular test job.
 
   kani:
     name: Kani (bounded model checking)
@@ -269,7 +280,10 @@ jobs:
           tool: cargo-llvm-cov
 
       - name: Rust coverage (unit tests)
-        run: cargo llvm-cov --workspace --all-features --lcov --output-path lcov.info
+        # `--all-features` would enable `allocator`, whose #[global_allocator]
+        # references enif_alloc — unlinkable outside the BEAM process. The
+        # BEAM-side allocator coverage comes from the ExUnit suite below.
+        run: cargo llvm-cov -p rustler -p rustler_codegen --features big_integer,serde --lcov --output-path lcov.info
 
       - name: Elixir coverage (ExUnit drives the NIF boundary)
         working-directory: rustler_tests

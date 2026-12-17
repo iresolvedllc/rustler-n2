@@ -112,5 +112,7 @@ pub use crate::serde::SerdeTerm;
 
 pub mod sys;
 
-#[cfg(not(panic = "unwind"))]
+// Kani verifies with its own panic strategy; the callback-safety invariant
+// still holds there because Kani instruments panics itself.
+#[cfg(all(not(panic = "unwind"), not(kani)))]
 compile_error!("Rustler relies on unwinding (panic = \"unwind\") for callback safety");
