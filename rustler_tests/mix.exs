@@ -8,6 +8,7 @@ defmodule RustlerTest.Mixfile do
       elixir: "~> 1.12",
       build_embedded: Mix.env() == :prod,
       start_permanent: Mix.env() == :prod,
+      test_coverage: [tool: ExCoveralls],
       deps: deps()
     ]
   end
@@ -20,7 +21,9 @@ defmodule RustlerTest.Mixfile do
     [
       {:rustler, path: "../rustler_mix", runtime: false},
       {:map_diff, "~> 1.3"},
-      {:stream_data, "~> 1.4", only: :test}
+      {:stream_data, "~> 1.4", only: :test},
+      # Coverage reporting for the CI coverage job
+      {:excoveralls, "~> 0.18", only: :test}
     ]
   end
 end

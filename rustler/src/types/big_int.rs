@@ -413,34 +413,54 @@ fn decode_oversized_large_big_declares_rejection_not_panic() {
 mod kani_harness {
     use super::*;
 
-    #[kani::proof]
-    fn decode_is_total_over_arbitrary_bytes() {
-        let bytes: [u8; 16] = kani::any();
-        let _ = decode_big_integer(&bytes);
-        // No assertion beyond "must not panic": termination + absence of
-        // arithmetic overflow and bounds violations is the property.
-    }
+    // The harnesses are deliberately TINY: Kani's bounded model checking
+    // instantiates num-bigint's arithmetic, and a first CI attempt with a
+    // 16-byte symbolic input ran for six hours before cancellation. Keep the
+    // symbolic state small and cap loop unwinding.
 
+    /// Decoder totality over a symbolic but small input: version, tag,
+    /// 1-byte length, sign, and 2 magnitude bytes (SMALL_BIG shape). The
+    /// property is "returns Ok or Err(BadArg), never panics".
     #[kani::proof]
-    fn small_big_roundtrip() {
-        // Constrain to SMALL_BIG_EXT inputs with a bounded magnitude length
-        // and a sign byte, so the harness verifies the encode/decode inverse
-        // property on the interesting branch.
-        let mut bytes: [u8; 8] = kani::any();
+    #[kani::unwind(4)]
+    fn decode_is_total_small_big() {
+        let mut bytes: [u8; 5] = kani::any();
         bytes[0] = EXTERNAL_TERM_FORMAT_VERSION;
         bytes[1] = SMALL_BIG_EXT;
-        bytes[2] = 4; // magnitude length
-        let sign: u8 = kani::any();
-        bytes[3] = if sign > 0 { 1 } else { 0 };
+        let _ = decode_big_integer(&bytes);
+    }
 
-        if let Ok(value) = decode_big_integer(&bytes) {
-            let encoded = encode_big_integer(&value);
-            match decode_big_integer(&encoded) {
-                // `Error` does not implement PartialEq, so compare the Ok arm
-                // directly instead of comparing `Result`s.
-                Ok(decoded) => assert!(decoded == value, "encode/decode round-trip"),
-                Err(_) => panic!("encoder output must always decode"),
-            }
+    /// Totality on the INTEGER branch: version, tag, and 4 symbolic payload
+    /// bytes. `from_signed_bytes_be` over 4 bytes is a bounded computation.
+    #[kani::proof]
+    fn decode_is_total_integer() {
+        let mut bytes: [u8; 6] = kani::any();
+        bytes[0] = EXTERNAL_TERM_FORMAT_VERSION;
+        bytes[1] = INTEGER;
+        let _ = decode_big_integer(&bytes);
+    }
+
+    /// Encode/decode round-trip for symbolic one-byte-magnitude values with
+    /// either sign (2^9 concrete cases). Any `Ok` from the decoder must
+    /// re-encode and decode back to the same value.
+    #[kani::proof]
+    #[kani::unwind(4)]
+    fn small_big_roundtrip() {
+        let sign: u8 = kani::any();
+        let magnitude: u8 = kani::any();
+
+        let value = if sign > 0 {
+            -BigInt::from(magnitude)
+        } else {
+            BigInt::from(magnitude)
+        };
+
+        let encoded = encode_big_integer(&value);
+        match decode_big_integer(&encoded) {
+            // `Error` does not implement PartialEq, so compare the Ok arm
+            // directly instead of comparing `Result`s.
+            Ok(decoded) => assert!(decoded == value, "encode/decode round-trip"),
+            Err(_) => panic!("encoder output must always decode"),
         }
     }
 }

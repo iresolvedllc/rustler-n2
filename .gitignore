@@ -33,6 +33,7 @@ Session.vim
 /rustler_tests/_build
 /rustler_tests/deps
 /rustler_tests/mix.lock
+/rustler_tests/cover
 Cargo.lock
 
 /rustler_codegen/target/
